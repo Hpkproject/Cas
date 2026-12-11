@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <!-- Must load first, as a plain classic script: establishes cross-origin
        isolation before any app preview or launcher logic runs. -->
-  <script src="./coi-serviceworker.js"></script>
+  <script src="./src/coi-serviceworker.js"></script>
   <title>CAS — Cora App Services</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/png" href="./icons/CAS-192.png" />
-  <link rel="stylesheet" href="./theme.css" />
+  <link rel="stylesheet" href="./styles/theme.css" />
+  <link rel="stylesheet" href="./store/style.css" />
 </head>
 <body>
   <div id="cas-boot-screen" aria-live="polite">
@@ -22,6 +23,6 @@
     <p class="cas-boot-status">Preparing your offline workspace<span class="cas-boot-dots">...</span></p>
   </div>
   <div id="root"></div>
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./src/app.js"></script>
 </body>
 </html>

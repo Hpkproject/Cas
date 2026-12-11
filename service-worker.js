@@ -8,7 +8,7 @@
  * -----------------------------------------------------------------------
  */
 
-const SHELL_CACHE_NAME = "cas-shell-v3";
+const SHELL_CACHE_NAME = "cas-shell-v8";
 const APP_CACHE_PREFIX = "cas-app-";
 const APP_CACHE_VERSION = "v9";
 const BASE_PATH = new URL("./", self.location.href).pathname.replace(/\/$/, "");
@@ -16,30 +16,38 @@ const SHELL_URL = `${BASE_PATH}/index.html`;
 const APP_URL_PREFIX = `${BASE_PATH}/apps`;
 const SHELL_ASSETS = [
   "index.html",
-  "app.js",
-  "launcher.js",
-  "shell.js",
-  "fs-manager.js",
-  "hpk-installer.js",
-  "plugin-installer.js",
-  "permissions.js",
-  "bw-manager.js",
-  "settings-app.js",
-  "pending-launch.js",
-  "offline-runtime.js",
-  "zip-reader.js",
-  "cas-perms-client.js",
-  "cas-perms-bridge.js",
-  "storage-sync.js",
-  "update-checker.js",
-  "uninstall.js",
-  "coi-serviceworker.js",
-  "theme.css",
-  "m3-theme.css",
+  "src/app.js",
+  "src/launcher.js",
+  "src/shell.js",
+  "src/fs-manager.js",
+  "src/hpk-installer.js",
+  "src/plugin-installer.js",
+  "src/permissions.js",
+  "src/bw-manager.js",
+  "src/settings-app.js",
+  "src/app-registry-events.js",
+  "src/pending-launch.js",
+  "src/offline-runtime.js",
+  "src/zip-reader.js",
+  "src/cas-perms-client.js",
+  "src/cas-perms-bridge.js",
+  "src/storage-sync.js",
+  "src/update-checker.js",
+  "src/uninstall.js",
+  "src/coi-serviceworker.js",
+  "styles/theme.css",
+  "styles/m3-theme.css",
   "icons/CAS-96.png",
   "icons/CAS-192.png",
   "icons/CAS-512.png",
   "icons/Hpk-96.png",
+  "store/index.html",
+  "store/style.css",
+  "store/src/store.js",
+  "store/sw.js",
+  "store/apps.json",
+  "store/manifest.json",
+  "store/store-icon.svg",
 ].map((path) => `${BASE_PATH}/${path}`);
 
 self.addEventListener("install", (event) => {
@@ -191,7 +199,9 @@ function appCacheName(appId) {
 }
 
 function shouldKeepCache(name) {
-  return name === SHELL_CACHE_NAME || new RegExp(`^cas-app-.+-${APP_CACHE_VERSION}$`).test(name);
+  return name === SHELL_CACHE_NAME ||
+    name.startsWith("cas-store-") ||
+    new RegExp(`^cas-app-.+-${APP_CACHE_VERSION}$`).test(name);
 }
 
 async function shellResponse(request) {

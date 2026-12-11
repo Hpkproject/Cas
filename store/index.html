@@ -3,20 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#141218">
-  <link rel="manifest" href="./manifest.json">
-  <link rel="icon" href="./store-icon.svg">
-  <link rel="stylesheet" href="./style.css">
-  <title>CAS Store</title>
+  <meta http-equiv="refresh" content="0;url=../?window=store">
+  <title>Opening CAS Store</title>
 </head>
 <body>
-  <main>
-    <header><img class="store-logo" src="./store-icon.svg" alt=""><h1>CAS Store</h1><p>Install offline-ready apps for Cora App Services.</p></header>
-    <section id="apps" aria-live="polite">Loading catalog…</section>
-  </main>
-  <script type="module" src="./store.js"></script>
-  <script>
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { scope: "./" });
-  </script>
+  <p>Opening CAS Store. <a href="../?window=store">Continue</a></p>
+  <script>location.replace(new URL("../?window=store", location.href));</script>
 </body>
 </html>

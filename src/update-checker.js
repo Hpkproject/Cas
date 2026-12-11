@@ -114,6 +114,7 @@ export async function applyUpdate({ app, hpkUrl, signature }) {
   const result = await installHpk(file, {
     isUpdate: true,
     previousPermissions: new Set(app.permissions ?? []),
+    sourceUrl: app.downloadUrl,
   });
 
   // installHpk's update path doesn't re-pin a public key (see

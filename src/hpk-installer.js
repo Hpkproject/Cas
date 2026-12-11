@@ -297,7 +297,7 @@ function formatDuration(seconds) {
  * an update can't silently expand what an app can do.
  */
 export async function installHpk(file, opts = {}) {
-  const { isUpdate = false, previousPermissions = new Set() } = opts;
+  const { isUpdate = false, previousPermissions = new Set(), sourceUrl } = opts;
   const { manifest, zip } = await parseHpk(file);
   const iconEntry = zip.file(manifest.icon);
   const iconBlob = iconEntry ? await iconEntry.async("blob") : null;
@@ -343,6 +343,7 @@ export async function installHpk(file, opts = {}) {
       type: "online",
       url: manifest.url,
       permissions: [...granted],
+      ...(sourceUrl ? { downloadUrl: sourceUrl } : {}),
       ...updateMeta,
     });
   }
@@ -355,7 +356,7 @@ export async function installHpk(file, opts = {}) {
   };
   report("Preparing archive", 0);
   try {
-    const result = await installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updateMeta, report);
+    const result = await installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updateMeta, report, sourceUrl);
     progress.done();
     console.info(`[CAS] installing "${manifest.name}": complete`);
     return result;
@@ -407,7 +408,7 @@ export async function importUpdatePublicKey(base64Spki) {
  * casf/CAS/apps/, copies its background worker (if any + granted) to the
  * protected casf/CAS/bws/ tree, then appends it to the app registry.
  */
-async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updateMeta = {}, report = () => {}) {
+async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updateMeta = {}, report = () => {}, sourceUrl) {
   const appName = sanitizeAppName(manifest.name);
   if (!appName) {
     throw new Error(`Invalid .hpk: app name "${manifest.name}" doesn't contain any usable characters (a-z, 0-9, -).`);
@@ -460,6 +461,7 @@ async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updat
     iconPath: `CAS/apps/${appName}/icon.png`,
     permissions: [...granted],
     backgroundWorker: hasBackgroundWorker,
+    ...(sourceUrl ? { downloadUrl: sourceUrl } : {}),
     ...updateMeta,
   });
 }

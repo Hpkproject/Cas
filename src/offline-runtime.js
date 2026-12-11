@@ -19,7 +19,7 @@ const APP_INDEX_PATH = "index.html";
 const CACHE_WRITE_CONCURRENCY = 6;
 
 function appUrlPrefix() {
-  const base = new URL("./", import.meta.url).pathname.replace(/\/$/, "");
+  const base = new URL("../", import.meta.url).pathname.replace(/\/$/, "");
   return `${base}/apps`;
 }
 

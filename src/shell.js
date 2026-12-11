@@ -1,56 +1,43 @@
 /**
- * shell.js
- * -----------------------------------------------------------------------
- * Renders the persistent chrome once casf is ready: the starfield
- * backdrop and a left sidebar (brand, Home, Install, Settings), with a
- * `<main>` content slot that launcher.js / settings-app.js render into
- * instead of owning the whole page. Switching between Home and Settings
- * is then just "render different content into the same slot" — the
- * sidebar itself never unmounts.
- * -----------------------------------------------------------------------
+ * Mounts the persistent CAS sidebar and main content area.
  */
-
-/**
- * @param {HTMLElement} root
- * @param {{ onHome: () => void, onInstall?: () => void, onSettings?: () => void, brandIconSrc?: string }} opts
- * @returns {{ main: HTMLElement, setActive: (name: "home"|"settings") => void }}
- */
-export function mountShell(root, { onHome, onInstall, onSettings, brandIconSrc = "./icons/CAS-96.png" } = {}) {
+export function mountShell(root, { onHome, onInstall } = {}) {
   const icons = {
-    home: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 10 8-6 8 6v9a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z"/><path d="M9 20h6"/></svg>`,
+    home: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 10 8-6 8 6v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/></svg>`,
     install: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg>`,
-    settings: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>`,
   };
+
   root.innerHTML = `
-    <div class="cas-space-bg" aria-hidden="true"></div>
     <div class="cas-shell">
-      <nav class="cas-sidebar">
-        <div class="cas-sidebar__brand"><img src="${brandIconSrc}" alt="" /></div>
-        <button class="cas-sidebar__btn" data-nav="home" title="Home" aria-current="true">${icons.home}</button>
-        ${onInstall ? `<button class="cas-sidebar__btn" data-nav="install" title="Install package">${icons.install}</button>` : ""}
+      <nav class="cas-sidebar" aria-label="CAS">
+        <a class="cas-sidebar__brand" href="#" data-nav="home" aria-label="CAS home">
+          <img src="./icons/CAS-96.png" alt="">
+        </a>
+        <div class="cas-sidebar__group">
+          <button class="cas-sidebar__btn is-active" data-nav="home" type="button" title="Home" aria-label="Home">${icons.home}</button>
+          ${onInstall ? `<button class="cas-sidebar__btn" data-nav="install" type="button" title="Install app" aria-label="Install app">${icons.install}</button>` : ""}
+        </div>
         <div class="cas-sidebar__spacer"></div>
-        ${onSettings ? `<button class="cas-sidebar__btn" data-nav="settings" title="Settings">${icons.settings}</button>` : ""}
+        <span class="cas-sidebar__version">CAS</span>
       </nav>
       <main class="cas-main" id="cas-main"></main>
     </div>
   `;
 
-  const handlers = { home: onHome, install: onInstall, settings: onSettings };
+  const handlers = { home: onHome, install: onInstall };
   const buttons = [...root.querySelectorAll("[data-nav]")];
-
-  for (const btn of buttons) {
-    btn.addEventListener("click", () => {
-      const name = btn.dataset.nav;
-      if (name === "home" || name === "settings") setActive(name);
+  for (const button of buttons) {
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      const name = button.dataset.nav;
+      if (name === "home") setActive(name);
       handlers[name]?.();
     });
   }
 
   function setActive(name) {
-    for (const btn of buttons) {
-      if (btn.dataset.nav === "home" || btn.dataset.nav === "settings") {
-        btn.setAttribute("aria-current", String(btn.dataset.nav === name));
-      }
+    for (const button of buttons) {
+      button.classList.toggle("is-active", button.dataset.nav === name);
     }
   }
 

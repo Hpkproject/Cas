@@ -1,7 +1,7 @@
 # CAS — Cora App Services
 
 Modular reference implementation: `casf` setup, the `.hpk`/`.casplugin`
-install pipelines, a sidebar launcher over a dark starfield theme, a
+install pipelines, a ChromeOS-inspired launcher with separate Settings and Store windows, a
 browser-native offline-app runtime backed by Service Worker + Cache API,
 cross-origin isolation, a per-app permission system with a Settings app
 to manage (and uninstall) apps and plugins, a signed update system, and
@@ -11,27 +11,33 @@ background workers.
 
 | File | Responsibility |
 |---|---|
-| `fs-manager.js` | `casf` picker, IndexedDB handle persistence, folder scaffolding, dependency downloads, CAS's own Notification permission request |
-| `pending-launch.js` | Durable stash for File Handling API launches, so a double-clicked `.hpk`/`.casplugin` survives first-run, a re-permission prompt, or the COI reload |
-| `hpk-installer.js` | `.hpk` parsing, install + permission dialogs, background-worker extraction, update-metadata pinning, registry writes |
-| `plugin-installer.js` | `.casplugin` parsing, install dialog, writes `api.js`/`main.js` to their two homes |
-| `permissions.js` | Permission ids/copy, install-time + one-off runtime consent dialogs, per-app/plugin grant storage, HTML-escaping helper |
-| `update-checker.js` | Fetches `updateUrl`, verifies the new `.hpk`'s signature against the app's pinned public key, applies the update |
-| `settings-app.js` | Built-in Settings screen: per-app/plugin permission toggles, manual "Check for updates" |
-| `bw-manager.js` | Boots every app/plugin background worker at CAS startup (idempotently); routes `CAS.import(x).method()` calls to the right running plugin worker |
-| `cas-perms-client.js` | Source of the injected `CAS` global (`CAS.fs.modify`, `CAS.notify`, `CAS.import`) — runs inside apps, app background workers, and plugin workers |
-| `cas-perms-bridge.js` | Host-side counterpart: receives `CAS.*` calls over `postMessage`, checks permissions, does the actual filesystem/Notification work |
-| `launcher.js` | Reads `index.json`, renders the search + grid UI, dispatches launches, Install/Settings buttons |
-| `offline-runtime.js` | Stages each offline app into a dedicated Cache Storage namespace, injects the favicon + `CAS` bridge script + storage shim, and opens the preview iframe shell |
-| `storage-sync.js` | Per-app storage shim + `key-values.json` read/write |
+| `src/fs-manager.js` | `casf` picker, IndexedDB handle persistence, folder scaffolding, dependency downloads, CAS's own Notification permission request |
+| `src/pending-launch.js` | Durable stash for File Handling API launches, so a double-clicked `.hpk`/`.casplugin` survives first-run, a re-permission prompt, or the COI reload |
+| `src/hpk-installer.js` | `.hpk` parsing, install + permission dialogs, background-worker extraction, update-metadata pinning, registry writes |
+| `src/plugin-installer.js` | `.casplugin` parsing, install dialog, writes `api.js`/`main.js` to their two homes |
+| `src/permissions.js` | Permission ids/copy, install-time + one-off runtime consent dialogs, per-app/plugin grant storage, HTML-escaping helper |
+| `src/update-checker.js` | Fetches `updateUrl`, verifies the new `.hpk`'s signature against the app's pinned public key, applies the update |
+| `src/settings-app.js` | Separate-window Settings for apps, accounts, personalization, permissions, lock screen and CAS details |
+| `src/app-registry-events.js` | Keeps the launcher in sync when apps are installed, updated or removed in another window |
+| `src/bw-manager.js` | Boots every app/plugin background worker at CAS startup (idempotently); routes `CAS.import(x).method()` calls to the right running plugin worker |
+| `src/cas-perms-client.js` | Source of the injected `CAS` global (`CAS.fs.modify`, `CAS.notify`, `CAS.import`) — runs inside apps, app background workers, and plugin workers |
+| `src/cas-perms-bridge.js` | Host-side counterpart: receives `CAS.*` calls over `postMessage`, checks permissions, does the actual filesystem/Notification work |
+| `src/launcher.js` | Reads `index.json`, renders the launcher/search UI, dispatches app launches |
+| `src/offline-runtime.js` | Stages each offline app into a dedicated Cache Storage namespace, injects the favicon + `CAS` bridge script + storage shim, and opens the preview iframe shell |
+| `src/storage-sync.js` | Per-app storage shim + `key-values.json` read/write |
 | `service-worker.js` | Serves the shell and `/apps/[appId]/*` routes from Cache Storage and stamps COOP/COEP headers on same-origin responses |
-| `coi-serviceworker.js` | Page-context bootstrap: registers `service-worker.js`, reloads at most once, and hands any pending File Handling API launch to `pending-launch.js` first |
-| `app.js` | Entry point: storage gate, launch draining, manual/drag-and-drop installs, boots background workers, mounts the launcher/Settings |
-| `theme.css` | Dark, space-themed look: CSS-only starfield background, sidebar/dialog/launcher/settings styles. No Material 3 chrome — see "Look and feel" below |
-| `shell.js` | Persistent sidebar (brand, Home, Install, Settings) with a `<main>` content slot; `launcher.js`/`settings-app.js` render into it instead of owning the whole page |
-| `uninstall.js` | Stops a running worker, deletes every file an app/plugin's install wrote, drops its registry entry — wired into the Settings app |
-| `index.html`, `manifest.json` | Shell page (loads `coi-serviceworker.js` first) and PWA manifest (`file_handlers` for `.hpk`/`.casplugin`, stable `id`, `launch_handler: focus-existing`) |
+| `src/coi-serviceworker.js` | Page-context bootstrap: registers `service-worker.js`, reloads at most once, and hands any pending File Handling API launch to `src/pending-launch.js` first |
+| `src/app.js` | Entry point: storage gate, launch draining, manual/drag-and-drop installs, boots background workers, mounts the launcher/Settings |
+| `styles/theme.css` | ChromeOS-inspired dark/light surfaces, launcher, Settings, dialogs and responsive layout |
+| `src/shell.js` | Persistent sidebar (Home, Store, Install, Settings) with a `<main>` content slot |
+| `src/uninstall.js` | Stops a running worker, deletes every file an app/plugin's install wrote, drops its registry entry — wired into Settings |
+| `store/` | App catalog and installer UI, mounted directly in CAS's Store window |
+| `index.html`, `manifest.json` | Shell page and PWA manifest (`file_handlers` for `.hpk`/`.casplugin`, stable `id`, `launch_handler: focus-existing`) |
 | `enterprise-policy/webapp-settings.sample.json` | Sample Chromium `WebAppSettings` policy for managed Cora OS devices — makes CAS start on login automatically, no per-user step |
+
+Application modules live under `src/`, stylesheets under `styles/`, and
+the Store module under `store/src/`. The shell loads the Store directly and
+opens it and Settings in their own CAS windows.
 
 ## How permissions work
 
@@ -48,7 +54,7 @@ regardless of what permission was granted — apps get everything else in
 registries that record who has what permission — see Security below for why
 that boundary is drawn at the whole tree rather than a few subfolders).
 
-The **Settings app** (gear icon in the launcher) lists every installed app
+The **Settings app** (gear icon in the shell) lists every installed app
 and plugin with checkboxes for each permission, backed by the same
 `grantPermission`/`revokePermission` calls the install-time dialogs use.
 Unchecking "Run in the background" for an app also terminates its running
@@ -126,29 +132,33 @@ requests to the correct `cas-app-[appId]-v1` cache bucket, falls back to
 `index.html` for SPA-style deep links, and stamps the COOP/COEP headers on
 every same-origin response so the shell keeps its isolation guarantees.
 
-## Look and feel
+## Launcher, Settings and account backup
 
-No more Material 3 dialog chrome — `theme.css` keeps the same violet/dark
-color roles but drops the M3 surface/elevation system for a plain dark
-background with a CSS-only starfield (layered `radial-gradient`s, no
-images) and a persistent left sidebar instead of a top bar per screen.
-`shell.js` mounts the sidebar once; `launcher.js` and `settings-app.js`
-render into its `<main>` slot rather than replacing the whole page, so
-switching between Home and Settings doesn't rebuild the sidebar each time.
-`html`/`body` now get an explicit `margin: 0` and dark `background` —
-their absence before was the actual cause of the white border around
-everything: the browser's default body margin was showing the page's
-default white background through the gap.
+The launcher has a searchable app grid, drag-to-reorder support, a date
+header and a direct Store entry. Settings and Store open in separate CAS
+windows. Settings includes app uninstall and
+signed updates, permission controls, a local profile, theme/wallpaper/
+cursor choices, and a CAS-only welcome lock screen. These appearance and
+profile settings affect CAS in this browser; the web app cannot change
+host OS accounts, wallpapers, cursors or device security.
+
+JXO sign-in is opt-in. When a user presses **Back up app list**, CAS uses
+`https://jxoj.github.io/Jxo/sdk.js` to store installed-app metadata in the
+user's JXO app data. CAS does not upload app binaries, and strips URL query
+strings and fragments from saved links so temporary signed download tokens
+are not sent with the backup. JXO's own `ts.json` allowlist controls which
+sites may authenticate; Settings checks that allowlist and reports when
+the current CAS hostname must first be added by the JXO site owner.
 
 ## Uninstalling
 
-The Settings app lists an **Uninstall** button next to each app/plugin's
+Settings lists an **Uninstall** button next to each app/plugin's
 permissions. It stops any running background worker first, then removes
 every directory that app/plugin's install wrote (`CAS/apps/[id]`,
 `CAS/apps/assets/[id]`, `CAS/apps/localstorage/[id]`, `CAS/bws/[id]` for an
 app; `CAS/apis/plugins/[id]`, `CAS/bws/plugins/[id]` for a plugin), and
 drops its registry entry last — so a failure partway through still leaves
-the app visible rather than silently orphaned on disk. See `uninstall.js`.
+the app visible rather than silently orphaned on disk. See `src/uninstall.js`.
 
 ## Security
 

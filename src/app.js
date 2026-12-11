@@ -20,7 +20,18 @@ import { installCasPlugin } from "./plugin-installer.js";
 import { mountLauncher } from "./launcher.js";
 import { mountShell } from "./shell.js";
 import { bootAll as bootBackgroundWorkers } from "./bw-manager.js";
-import { openSettingsApp } from "./settings-app.js";
+import {
+  applyPreferences,
+  lockCasScreen,
+  openSettingsApp,
+  PREFERENCES_KEY,
+  readPreferences,
+} from "./settings-app.js";
+import { mountStore } from "../store/src/store.js";
+import {
+  announceAppRegistryChange,
+  subscribeToAppRegistryChange,
+} from "./app-registry-events.js";
 import {
   captureLaunches,
   onLaunch,
@@ -34,6 +45,7 @@ captureLaunches();
 /** Set once casf is available and the launcher is on screen. */
 let installerReady = false;
 let refreshLauncher = async () => {};
+let destroyCurrentView = () => {};
 let draining = false;
 let packageHostMode = false;
 
@@ -44,36 +56,17 @@ onLaunch(() => {
 });
 
 async function main() {
+  applyPreferences(document);
+  window.addEventListener("storage", (event) => {
+    if (event.key !== PREFERENCES_KEY && event.key !== null) return;
+    applyPreferences(document);
+  });
   registerServiceWorker();
   wireManualInstallPaths();
-  wireAppManagerBridge();
-  await boot();
-}
-
-function wireAppManagerBridge() {
-  if (new URLSearchParams(location.search).get("mode") !== "appmgr") return;
-  window.addEventListener("message", async (event) => {
-    if (event.origin !== location.origin || event.source !== window.parent) return;
-    const message = event.data;
-    if (!message || message.type !== "cas:appmgr-install" || typeof message.url !== "string") return;
-    const respond = (payload) => event.source.postMessage({
-      type: "cas:appmgr-result",
-      requestId: message.requestId,
-      ...payload,
-    }, event.origin);
-    try {
-      const response = await fetch(new URL(message.url, location.href), { credentials: "same-origin" });
-      if (!response.ok) throw new Error(`HPK request failed (${response.status}).`);
-      const blob = await response.blob();
-      const file = new File([blob], message.filename || "store-app.hpk", { type: "application/octet-stream" });
-      const installed = await installHpk(file);
-      respond({ ok: Boolean(installed), app: installed ?? null });
-    } catch (error) {
-      console.error("[CAS] Store installation failed:", error);
-      respond({ ok: false, error: String(error?.message ?? error) });
-    }
+  subscribeToAppRegistryChange(() => {
+    refreshLauncher().catch((err) => console.error("[CAS] app list refresh failed:", err));
   });
-  window.parent !== window && window.parent.postMessage({ type: "cas:appmgr-ready" }, location.origin);
+  await boot();
 }
 
 /**
@@ -110,6 +103,14 @@ async function boot({ storageReady = false } = {}) {
     console.error("[CAS] background worker boot failed:", err)
   );
 
+  const windowMode = new URLSearchParams(location.search).get("window");
+  if (windowMode === "store" || windowMode === "settings") {
+    installerReady = true;
+    await mountCasWindow(root, windowMode);
+    finishBootScreen();
+    return;
+  }
+
   const pending = await readPendingLaunches();
   if (pending.length) {
     packageHostMode = true;
@@ -124,13 +125,17 @@ async function boot({ storageReady = false } = {}) {
     return;
   }
 
-  const shell = mountShell(root, {
-    onHome: () => boot(),
+  let shell;
+  shell = mountShell(root, {
+    onHome: async () => {
+      shell.setActive("home");
+      await mountLauncherView(shell.main);
+    },
     onInstall: openInstallPicker,
-    onSettings: () => openSettingsApp(),
   });
 
   await mountLauncherView(shell.main);
+  if (readPreferences().lockOnLaunch) lockCasScreen(document);
   await drainPendingLaunches();
   finishBootScreen();
 }
@@ -139,7 +144,7 @@ function renderPackageLaunchMode(root, pending) {
   root.innerHTML = `
     <div class="cas-space-bg" aria-hidden="true"></div>
     <main class="cas-package-mode">
-      <div class="cas-package-mode__orb" aria-hidden="true">✦</div>
+      <div class="cas-package-mode__orb" aria-hidden="true"></div>
       <p class="cas-boot-kicker">CORA APP SERVICES</p>
       <h1>Package received</h1>
       <p>Opening the secure installer for ${escapeHtml(describeFileList(pending))}…</p>
@@ -162,15 +167,36 @@ function finishBootScreen() {
 }
 
 async function mountLauncherView(mainEl) {
-  const { refresh } = await mountLauncher(mainEl);
+  destroyCurrentView();
+  const { refresh, destroy } = await mountLauncher(mainEl, {
+    onStore: () => openCasWindow("store"),
+    onSettings: () => openCasWindow("settings"),
+  });
+  destroyCurrentView = destroy;
   refreshLauncher = refresh;
   installerReady = true;
 }
 
-/** Settings' "Back" / sidebar's Home: re-highlight Home and re-render the grid, without rebuilding the sidebar itself. */
-async function returnHome(shell) {
-  shell.setActive("home");
-  await mountLauncherView(shell.main);
+async function mountCasWindow(root, mode) {
+  document.title = mode === "store" ? "CAS Store" : "CAS Settings";
+  document.body.dataset.casWindow = mode;
+  if (mode === "store") {
+    await mountStore(root);
+  } else {
+    await openSettingsApp(root, { onStore: () => openCasWindow("store") });
+  }
+}
+
+function openCasWindow(mode) {
+  const url = new URL(location.href);
+  url.searchParams.set("window", mode);
+  const size = mode === "store" ? "width=1080,height=800" : "width=1000,height=760";
+  const child = window.open(url.href, `cas-${mode}-window`, `popup,${size},resizable=yes`);
+  if (!child) {
+    alert(`CAS couldn't open ${mode === "store" ? "the Store" : "Settings"}. Allow pop-ups for CAS and try again.`);
+    return;
+  }
+  child.focus();
 }
 
 /**
@@ -228,8 +254,8 @@ async function renderStorageGate(root) {
 /** Registers the shell service worker (caches index.html, stamps COOP/COEP, routes app previews). */
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
-  const workerUrl = new URL("./service-worker.js?v=12", import.meta.url);
-  const scope = new URL("./", import.meta.url).pathname;
+  const workerUrl = new URL("../service-worker.js?v=13", import.meta.url);
+  const scope = new URL("../", import.meta.url).pathname;
   navigator.serviceWorker
     .register(workerUrl, { scope, updateViaCache: "none" })
     .then((registration) => registration.update())
@@ -401,7 +427,8 @@ async function installFromFile(file) {
   }
   try {
     if (file.name.endsWith(".hpk")) {
-      await installHpk(file);
+      const installed = await installHpk(file);
+      if (installed) announceAppRegistryChange();
     } else if (file.name.endsWith(".casplugin")) {
       await installCasPlugin(file);
       await bootBackgroundWorkers(); // start the newly-installed plugin immediately
