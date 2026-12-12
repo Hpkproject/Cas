@@ -32,6 +32,7 @@ import {
 } from "./install-jobs.js";
 
 const PREFERENCES_KEY = "cas.preferences.v1";
+const CAS_SHELL_VERSION = "1.0.0";
 const PROFILE_MARKS = ["C", "A", "B", "M", "S", "R"];
 const JXO_SDK_URL = "https://jxoj.github.io/Jxo/sdk.js";
 const JXO_TRUSTED_SITES_URL = "https://jxoj.github.io/Jxo/ts.json";
@@ -57,6 +58,16 @@ const WALLPAPERS = {
   sunset: "radial-gradient(ellipse at 70% 0%, rgba(161, 75, 96, .31), transparent 42%), radial-gradient(ellipse at 12% 95%, rgba(154, 104, 49, .24), transparent 45%)",
   meadow: "radial-gradient(ellipse at 76% 0%, rgba(54, 126, 91, .3), transparent 43%), radial-gradient(ellipse at 10% 100%, rgba(60, 86, 125, .24), transparent 45%)",
 };
+const CAS_CHANGELOG = [
+  {
+    version: CAS_SHELL_VERSION,
+    changes: [
+      "Launch installed apps directly from CAS storage, including nested game pages and their assets.",
+      "Manage resumable downloads, installs, and background work from Jobs.",
+      "Review app permissions and keep private app data in per-app storage.",
+    ],
+  },
+];
 const SECTIONS = [
   { id: "apps", label: "Apps", group: "System", icon: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>', summary: "Installed apps, updates and uninstall controls", keywords: "applications installed update store" },
   { id: "downloads", label: "Jobs", group: "System", icon: '<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg>', summary: "Running jobs, downloads, installs and history", keywords: "install progress downloads storage jobs background services" },
@@ -194,7 +205,7 @@ export async function openSettingsApp(root, { onStore } = {}) {
       else if (sectionId === "accounts") renderAccountsSection(content);
       else if (sectionId === "personalization") renderPersonalizationSection(content);
       else if (sectionId === "privacy") await renderPrivacySection(content, isCurrentSection);
-      else renderAboutSection(content);
+      else if (sectionId === "about") await renderAboutSection(content, isCurrentSection);
       if (!isCurrentSection()) return;
       animateSettingsPage(content);
     } catch (error) {
@@ -903,16 +914,64 @@ async function renderPrivacySection(root) {
   root.querySelector("#cas-lock-now").addEventListener("click", () => lockCasScreen(root.ownerDocument));
 }
 
-function renderAboutSection(root) {
+async function renderAboutSection(root, isCurrentSection = () => true) {
   root.innerHTML = `
     <section class="cas-settings-page">
       <h2>About CAS</h2>
+      <p class="cas-settings-note">Version details and recent changes.</p>
       <article class="cas-settings-card cas-about-card">
         <img src="./icons/CAS-96.png" alt="" width="56" height="56">
-        <div><h3>Cora App Services</h3></div>
+        <div><h3>Cora App Services</h3><p>Apps, storage, and background tasks in one place.</p></div>
+      </article>
+      <article class="cas-settings-card">
+        <div class="cas-settings-card__heading"><div><h3>Versions</h3></div></div>
+        <dl class="cas-about-versions">
+          <div><dt>CAS shell</dt><dd>v${CAS_SHELL_VERSION}</dd></div>
+          <div><dt>Service worker</dt><dd id="cas-about-sw-version">Checking…</dd></div>
+        </dl>
+        <p class="cas-settings-note" id="cas-about-sw-detail" aria-live="polite"></p>
+      </article>
+      <article class="cas-settings-card">
+        <div class="cas-settings-card__heading"><div><h3>Changelog</h3></div></div>
+        <div class="cas-about-changelog">
+          ${CAS_CHANGELOG.map(({ version, changes }) => `
+            <section>
+              <h4>CAS v${escapeHtml(version)}</h4>
+              <ul>${changes.map((change) => `<li>${escapeHtml(change)}</li>`).join("")}</ul>
+            </section>
+          `).join("")}
+        </div>
       </article>
     </section>
   `;
+  const version = root.querySelector("#cas-about-sw-version");
+  const detail = root.querySelector("#cas-about-sw-detail");
+  if (!("serviceWorker" in navigator)) {
+    version.textContent = "Not supported";
+    detail.textContent = "This browser does not support service workers.";
+    return;
+  }
+  try {
+    const scope = new URL("../", import.meta.url).pathname;
+    const registration = await navigator.serviceWorker.getRegistration(scope);
+    if (!isCurrentSection()) return;
+    const worker = navigator.serviceWorker.controller ||
+      registration?.active || registration?.waiting || registration?.installing;
+    if (!worker) {
+      version.textContent = "Not active";
+      detail.textContent = "No CAS service worker is currently registered for this shell.";
+      return;
+    }
+    const workerUrl = new URL(worker.scriptURL);
+    const workerVersion = workerUrl.searchParams.get("v");
+    version.textContent = workerVersion ? `v${workerVersion}` : "Unversioned";
+    detail.textContent = `Scope: ${registration?.scope ?? scope}`;
+  } catch (error) {
+    if (!isCurrentSection()) return;
+    console.error("[CAS] could not read the active service worker version:", error);
+    version.textContent = "Unavailable";
+    detail.textContent = `Couldn't read the service worker version: ${error.message}`;
+  }
 }
 
 function savePreferences(preferences, status, message) {

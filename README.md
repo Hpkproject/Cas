@@ -183,7 +183,9 @@ Store open in separate CAS windows. Settings includes app uninstall and
 signed updates, permission controls, a local profile, theme/wallpaper/
 cursor choices, and a CAS-only welcome lock screen. These appearance and
 profile settings affect CAS in this browser; the web app cannot change
-host OS accounts, wallpapers, cursors or device security.
+host OS accounts, wallpapers, cursors or device security. Settings > About
+shows the CAS shell version, the active service-worker version, and a
+changelog.
 
 JXO sign-in is opt-in. When a user presses **Back up app list**, CAS uses
 `https://jxoj.github.io/Jxo/sdk.js` to store installed-app metadata in the

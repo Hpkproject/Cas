@@ -108,7 +108,7 @@ async function ensureAppFileServingWorker() {
   if (!("serviceWorker" in navigator)) {
     throw new Error("Offline apps need the CAS service worker to stream files from CAS storage.");
   }
-  const scriptUrl = new URL("../service-worker.js?v=26", import.meta.url).href;
+  const scriptUrl = new URL("../service-worker.js?v=30", import.meta.url).href;
   const scope = new URL("../", import.meta.url).pathname;
   const registration = await navigator.serviceWorker.register(scriptUrl, {
     scope,
@@ -381,24 +381,7 @@ function buildAppNavigationScript(appId) {
     var destination = normalizeAppRoute(url);
     var child = originalOpen.call(window, "", target || "_blank", features || "popup");
     if (!child) return child;
-    child.document.open();
-    child.document.write("<!doctype html><title>Loading app…</title><p>Loading…</p>");
-    child.document.close();
-    fetch(destination).then(function (response) {
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      return response.text();
-    }).then(function (markup) {
-      var base = '<base href="' + appBase.replace(/"/g, "&quot;") + '">';
-      child.document.open();
-      child.document.write(markup.replace(/<head(\\s[^>]*)?>/i, function (head) {
-        return head + base;
-      }));
-      child.document.close();
-      child.focus();
-    }).catch(function (error) {
-      console.error("[CAS] could not open app route", destination.href, error);
-      child.document.body.textContent = "Could not load app page.";
-    });
+    child.location.replace(destination);
     return child;
   }
   var originalOpen = window.open;
@@ -413,6 +396,12 @@ function buildAppNavigationScript(appId) {
       } else {
         destination.pathname = appPath + destination.pathname.replace(/^\\/+/, "");
       }
+    }
+    if (destination.origin === location.origin &&
+        destination.pathname.indexOf(appPath) === 0 &&
+        !/\\.[^/]+$/.test(destination.pathname.slice(appPath.length))) {
+      if (!destination.pathname.endsWith("/")) destination.pathname += "/";
+      destination.pathname += "index.html";
     }
     if (destination.href !== before) {
       console.info("[CAS] app route normalized:", before, "->", destination.href);

@@ -8,7 +8,7 @@
  * -----------------------------------------------------------------------
  */
 
-const SHELL_CACHE_NAME = "cas-shell-v20";
+const SHELL_CACHE_NAME = "cas-shell-v24";
 const DOWNLOAD_CACHE_NAME = "cas-install-downloads-v1";
 const FS_DB_NAME = "cas-fs-handles";
 const FS_DB_STORE = "handles";
@@ -166,6 +166,14 @@ async function maybeAppResponse(request, clientId) {
   try {
     let file = await readAppFileIfPresent(resolved.appId, resolved.relativePath);
     if (file) return appFileResponse(file, request);
+
+    if (resolved.pageDirectory) {
+      file = await readAppFileIfPresent(
+        resolved.appId,
+        `${resolved.pageDirectory}/${resolved.relativePath}`
+      );
+      if (file) return appFileResponse(file, request);
+    }
 
     const directoryIndex = appDirectoryIndex(resolved.relativePath);
     if (directoryIndex !== resolved.relativePath) {
@@ -374,6 +382,7 @@ async function resolveAppRequest(request, clientId) {
   return {
     appId: clientApp.appId,
     relativePath,
+    pageDirectory: clientApp.relativePath.split("/").slice(0, -1).join("/"),
   };
 }
 
