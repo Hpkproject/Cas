@@ -12,6 +12,13 @@ import { PERMISSIONS, declaredPermissions, showPermissionDialog } from "./permis
 import { installAppBackgroundWorker } from "./bw-manager.js";
 import { stageOfflineAppFromArchive } from "./offline-runtime.js";
 import { openZip } from "./zip-reader.js";
+import {
+  completeInstallJob,
+  cancelInstallJob,
+  createInstallJob,
+  failInstallJob,
+  updateInstallJob,
+} from "./install-jobs.js";
 
 let installPopupOpened = false;
 
@@ -27,6 +34,8 @@ export function resetInstallPopupState() {
 // per-file sizes bounded without imposing a total archive-size limit.
 const MAX_ASSET_ENTRIES = 20000;
 const MAX_ASSET_ENTRY_BYTES = 50 * 1024 * 1024;
+const MAX_IN_MEMORY_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const RESERVED_APP_IDS = new Set(["assets", "localstorage", "runtime", "storage"]);
 
 /** Accepts the manifest key in whatever casing the .hpk author used. */
 function backgroundWorkerFileName(manifest) {
@@ -55,15 +64,19 @@ async function loadJSZip() {
  */
 export async function parseHpk(file) {
   let zip;
-  try {
-    const JSZip = await loadJSZip();
-    zip = await JSZip.loadAsync(file, {
-      checkCRC32: false,
-      createFolders: false,
-    });
-  } catch (err) {
-    console.warn("[CAS] JSZip could not read the archive; switching to the native unzipper.", err);
+  if (file.size > MAX_IN_MEMORY_ARCHIVE_BYTES) {
     zip = await openZip(file);
+  } else {
+    try {
+      const JSZip = await loadJSZip();
+      zip = await JSZip.loadAsync(file, {
+        checkCRC32: false,
+        createFolders: false,
+      });
+    } catch (err) {
+      console.warn("[CAS] JSZip could not read the archive; switching to the native unzipper.", err);
+      zip = await openZip(file);
+    }
   }
 
   const manifestEntry = zip.file("manifest.json");
@@ -104,6 +117,14 @@ export function showInstallDialog({ name, desc, icon }) {
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
     dialog.className = "cas-dialog";
+    let settled = false;
+    const finish = (confirmed) => {
+      if (settled) return;
+      settled = true;
+      dialog.close();
+      dialog.remove();
+      resolve(confirmed);
+    };
     dialog.innerHTML = `
       <div class="cas-dialog__body">
         <img class="cas-dialog__icon" alt="" />
@@ -122,9 +143,11 @@ export function showInstallDialog({ name, desc, icon }) {
     dialog.addEventListener("click", (e) => {
       const action = e.target?.dataset?.action;
       if (!action) return;
-      dialog.close();
-      dialog.remove();
-      resolve(action === "install");
+      finish(action === "install");
+    });
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finish(false);
     });
 
     document.body.appendChild(dialog);
@@ -212,78 +235,6 @@ function showPopupInstallDialog(popup, { name, desc, icon }) {
   });
 }
 
-function createInstallProgress(name, size) {
-  const dialog = document.createElement("dialog");
-  dialog.className = "cas-dialog";
-  dialog.innerHTML = `
-    <div class="cas-dialog__body">
-      <h2 class="cas-dialog__title"></h2>
-      <p class="cas-dialog__desc">Starting installation...</p>
-      <progress min="0" max="100" value="0" style="width:100%;margin-top:16px"></progress>
-      <small style="display:block;margin-top:10px;color:#999"></small>
-    </div>
-  `;
-  dialog.querySelector(".cas-dialog__title").textContent = `Installing ${name}`;
-  document.body.appendChild(dialog);
-  dialog.showModal();
-  const started = performance.now();
-  const status = dialog.querySelector(".cas-dialog__desc");
-  const bar = dialog.querySelector("progress");
-  const detail = dialog.querySelector("small");
-
-  return {
-    update(phase, percent) {
-      status.textContent = phase;
-      if (percent !== null) {
-        bar.value = percent;
-        const elapsed = (performance.now() - started) / 1000;
-        const remaining = percent > 0 ? Math.max(0, (elapsed / percent) * (100 - percent)) : null;
-        detail.textContent = remaining === null
-          ? `${formatBytes(size)} archive`
-          : `${percent}% · about ${formatDuration(remaining)} remaining`;
-      } else {
-        detail.textContent = `${formatBytes(size)} archive`;
-      }
-    },
-    done() {
-      bar.value = 100;
-      status.textContent = "Installed. Refreshing launcher...";
-      detail.textContent = "Complete";
-      window.setTimeout(() => {
-        dialog.close();
-        dialog.remove();
-      }, 700);
-    },
-    fail(err) {
-      status.textContent = "Installation failed";
-      detail.textContent = err.message;
-      dialog.querySelector(".cas-dialog__title").textContent = `Could not install ${name}`;
-      window.setTimeout(() => {
-        dialog.close();
-        dialog.remove();
-      }, 1800);
-    },
-  };
-}
-
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes} bytes`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = "bytes";
-  for (const next of units) {
-    value /= 1024;
-    unit = next;
-    if (value < 1024) break;
-  }
-  return `${value.toFixed(1)} ${unit}`;
-}
-
-function formatDuration(seconds) {
-  if (seconds < 60) return `${Math.ceil(seconds)}s`;
-  return `${Math.floor(seconds / 60)}m ${Math.ceil(seconds % 60)}s`;
-}
-
 /**
  * Full install flow for one .hpk File: parse -> confirm -> write to disk.
  * Returns the installed app's registry entry, or null if the user
@@ -302,6 +253,7 @@ export async function installHpk(file, opts = {}) {
   const iconEntry = zip.file(manifest.icon);
   const iconBlob = iconEntry ? await iconEntry.async("blob") : null;
   const iconObjectUrl = iconBlob ? URL.createObjectURL(iconBlob) : "";
+  const jobId = opts.jobId ?? createInstallJob(manifest.name, "Waiting for confirmation");
 
   if (!isUpdate) {
     const confirmed = await showInstallDialog({
@@ -311,8 +263,12 @@ export async function installHpk(file, opts = {}) {
     });
     if (!confirmed) {
       if (iconObjectUrl) URL.revokeObjectURL(iconObjectUrl);
+      cancelInstallJob(jobId);
       return null;
     }
+    updateInstallJob(jobId, "Waiting for permission choices");
+  } else {
+    updateInstallJob(jobId, "Checking requested permissions");
   }
   // Collect requested permissions: whatever the manifest declares, plus an
   // implicit "background_workers" request if it names a background worker
@@ -337,31 +293,38 @@ export async function installHpk(file, opts = {}) {
   const updateMeta = await resolveUpdateMetadata(manifest, isUpdate);
 
   if (manifest.type === "online") {
-    return appendRegistryEntry({
-      name: manifest.name,
-      desc: manifest.desc,
-      type: "online",
-      url: manifest.url,
-      permissions: [...granted],
-      ...(sourceUrl ? { downloadUrl: sourceUrl } : {}),
-      ...updateMeta,
-    });
+    try {
+      updateInstallJob(jobId, "Registering app");
+      const entry = await appendRegistryEntry({
+        name: manifest.name,
+        desc: manifest.desc,
+        type: "online",
+        url: manifest.url,
+        permissions: [...granted],
+        ...(sourceUrl ? { downloadUrl: sourceUrl } : {}),
+        ...updateMeta,
+      });
+      completeInstallJob(jobId);
+      return entry;
+    } catch (error) {
+      failInstallJob(jobId, error);
+      throw error;
+    }
   }
 
-  const progress = createInstallProgress(manifest.name, file.size);
   const report = (phase, completed, total = 0) => {
     const percent = total ? Math.min(99, Math.round((completed / total) * 100)) : null;
-    progress.update(phase, percent);
+    updateInstallJob(jobId, phase, percent, `${file.size} byte package`);
     console.info(`[CAS] installing "${manifest.name}": ${phase}${percent === null ? "" : ` (${percent}%)`}`);
   };
   report("Preparing archive", 0);
   try {
     const result = await installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updateMeta, report, sourceUrl);
-    progress.done();
+    completeInstallJob(jobId);
     console.info(`[CAS] installing "${manifest.name}": complete`);
     return result;
   } catch (err) {
-    progress.fail(err);
+    failInstallJob(jobId, err);
     throw err;
   }
 }
@@ -413,6 +376,9 @@ async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updat
   if (!appName) {
     throw new Error(`Invalid .hpk: app name "${manifest.name}" doesn't contain any usable characters (a-z, 0-9, -).`);
   }
+  if (RESERVED_APP_IDS.has(appName)) {
+    throw new Error(`Invalid .hpk: app name "${manifest.name}" conflicts with a CAS storage directory.`);
+  }
 
   const entryPointEntry = zip.file("index.html");
   if (!entryPointEntry) {
@@ -426,8 +392,7 @@ async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updat
     await fs.writeFile(["CAS", "apps", appName, "icon.png"], iconBlob);
   }
 
-  await packageAssets(zip, appName);
-  report("Extracting app files", 45, 100);
+  report("Preparing app storage", 45, 100);
 
   let hasBackgroundWorker = false;
   if (bwFile && granted.has(PERMISSIONS.BACKGROUND_WORKERS)) {
@@ -447,8 +412,8 @@ async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updat
     zip,
     iconBlob,
     (completed, total) => {
-      const cachePercent = 45 + Math.round((completed / Math.max(1, total)) * 50);
-      report("Unzipping and caching app files", cachePercent, 100);
+      const extractPercent = 45 + Math.round((completed / Math.max(1, total)) * 50);
+      report("Unzipping app files to CAS storage", extractPercent, 100);
     }
   );
   report("Registering app", 95, 100);
@@ -464,32 +429,6 @@ async function installOfflineApp(manifest, zip, iconBlob, granted, bwFile, updat
     ...(sourceUrl ? { downloadUrl: sourceUrl } : {}),
     ...updateMeta,
   });
-}
-
-/**
- * Re-zips the .hpk's assets/ subtree (recursively) into a single
- * assets.zip, preserving nested paths, and saves it to
- * casf/CAS/apps/assets/[appname]/assets.zip. Entries that try to escape
- * the assets/ subtree (zip slip: "assets/../../evil.js") are dropped.
- */
-async function packageAssets(zip, appName) {
-  console.info(`[CAS] direct filesystem install enabled for "${appName}"; skipping assets.zip creation.`);
-}
-
-/** Same zip-slip guard used when re-extracting assets.zip later — see offline-runtime.js. */
-function sanitizeRelativePath(name) {
-  const out = [];
-  for (const raw of String(name).replace(/\\/g, "/").split("/")) {
-    const segment = raw.trim();
-    if (segment === "" || segment === ".") continue;
-    if (segment === "..") {
-      if (out.length === 0) return null;
-      out.pop();
-      continue;
-    }
-    out.push(segment);
-  }
-  return out.length ? out.join("/") : null;
 }
 
 /** Appends an app entry to casf/CAS/apps/index.json, replacing any prior entry with the same appId/name. */

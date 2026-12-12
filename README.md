@@ -1,8 +1,8 @@
 # CAS — Cora App Services
 
 Modular reference implementation: `casf` setup, the `.hpk`/`.casplugin`
-install pipelines, a ChromeOS-inspired launcher with separate Settings and Store windows, a
-browser-native offline-app runtime backed by Service Worker + Cache API,
+install pipelines, a ChromeOS-inspired launcher with separate Settings and
+Store windows, a browser-native offline-app runtime streamed from the CAS filesystem,
 cross-origin isolation, a per-app permission system with a Settings app
 to manage (and uninstall) apps and plugins, a signed update system, and
 background workers.
@@ -20,12 +20,14 @@ background workers.
 | `src/settings-app.js` | Separate-window Settings for apps, accounts, personalization, permissions, lock screen and CAS details |
 | `src/app-registry-events.js` | Keeps the launcher in sync when apps are installed, updated or removed in another window |
 | `src/bw-manager.js` | Boots every app/plugin background worker at CAS startup (idempotently); routes `CAS.import(x).method()` calls to the right running plugin worker |
-| `src/cas-perms-client.js` | Source of the injected `CAS` global (`CAS.fs.modify`, `CAS.notify`, `CAS.import`) — runs inside apps, app background workers, and plugin workers |
+| `src/cas-perms-client.js` | Source of the injected `CAS` global (`CAS.fs.*`, `CAS.jobs.*`, `CAS.notify`, `CAS.import`) — runs inside apps, app background workers, and plugin workers |
 | `src/cas-perms-bridge.js` | Host-side counterpart: receives `CAS.*` calls over `postMessage`, checks permissions, does the actual filesystem/Notification work |
 | `src/launcher.js` | Reads `index.json`, renders the launcher/search UI, dispatches app launches |
-| `src/offline-runtime.js` | Stages each offline app into a dedicated Cache Storage namespace, injects the favicon + `CAS` bridge script + storage shim, and opens the preview iframe shell |
+| `src/files-app.js`, `src/camera-app.js` | Browse `casf/CAS/userspace` and save camera photos there |
+| `src/install-jobs.js` | Tracks live jobs and history; coordinates persistent Store downloads with the service worker |
+| `src/offline-runtime.js` | Extracts app files to CAS storage, injects the favicon + `CAS` bridge script + storage shim, and opens the preview iframe shell |
 | `src/storage-sync.js` | Per-app storage shim + `key-values.json` read/write |
-| `service-worker.js` | Serves the shell and `/apps/[appId]/*` routes from Cache Storage and stamps COOP/COEP headers on same-origin responses |
+| `service-worker.js` | Serves the shell and streams `/apps/[appId]/*` files from the persisted CAS folder, downloads Store packages in the background, and stamps COOP/COEP headers |
 | `src/coi-serviceworker.js` | Page-context bootstrap: registers `service-worker.js`, reloads at most once, and hands any pending File Handling API launch to `src/pending-launch.js` first |
 | `src/app.js` | Entry point: storage gate, launch draining, manual/drag-and-drop installs, boots background workers, mounts the launcher/Settings |
 | `styles/theme.css` | ChromeOS-inspired dark/light surfaces, launcher, Settings, dialogs and responsive layout |
@@ -39,20 +41,52 @@ Application modules live under `src/`, stylesheets under `styles/`, and
 the Store module under `store/src/`. The shell loads the Store directly and
 opens it and Settings in their own CAS windows.
 
+Store package downloads run in CAS's service worker and are persisted as
+16 MiB Cache Storage chunks, so closing the Store window does not cancel
+an active download and interrupted ranges can resume. Large HPK archives
+are read from their central directory and extracted as streams to avoid
+buffering the entire package in memory. CAS installs the completed package
+from its main window and still asks for the usual install and permission
+confirmations. Settings > Jobs lets you pause, resume, or delete
+saved downloads. The temporary downloaded package is removed after its
+contents are installed; app files remain in `casf/CAS/apps/[appId]`. If no
+main CAS window is open when the download finishes, the package waits until
+CAS is opened again. Browser shutdown or
+operating-system suspension may pause service-worker work.
+
 ## How permissions work
 
-A `.hpk` manifest can declare `"permissions": ["notif", "filesystem", "background_workers"]`
+A `.hpk` manifest can declare `"permissions": ["notif", "app_storage", "background_workers"]`
 and, for a background worker, `"Background_Worker": "sw.js"` (naming a script
 inside the archive). At install time, `hpk-installer.js` shows one dialog for
 the app itself and a second listing exactly the permissions it asked for —
 nothing implicit. If an app calls `CAS.notify()` / `CAS.fs.modify()` at
 runtime without having declared the matching permission, it gets a one-off
-consent prompt instead of a hard failure. `CAS.fs.modify(path, content)`
-writes relative to `casf`, but the entire `CAS/` tree is hard-blocked
-regardless of what permission was granted — apps get everything else in
-`casf` to themselves, never CAS's own internals (including the app/plugin
-registries that record who has what permission — see Security below for why
-that boundary is drawn at the whole tree rather than a few subfolders).
+consent prompt instead of a hard failure. The legacy `filesystem` permission
+allows writes outside the protected `CAS/` tree and top-level `apps/` directory. New apps should use
+`app_storage`: `CAS.fs.modify(path, content)`, `CAS.fs.read(path)`, and
+`CAS.fs.list(path)` are scoped to `casf/CAS/apps/storage/[appname]/` and
+default to a 5 GB per-app limit.
+When needed, CAS removes the oldest files in that app's private storage and
+records the removed paths in Settings > Jobs. Apps can call
+`CAS.fs.requestUserSpaceAccess()` from a user action to ask the user to
+choose a folder in `casf/CAS/userspace`, then use
+`CAS.fs.writeUserSpace(folderPath, filePath, content)` to write only in the
+selected folder.
+Existing `casf/userspace` files are merged into `casf/CAS/userspace` during
+CAS startup. App storage reads fall back to the legacy `casf/CAS/apps/[appname]`
+location and copy files into the new private-storage directory when space
+permits. An app can call `CAS.fs.requestAppStorage(bytes)` to request a larger
+limit; CAS asks for the app-storage permission if needed and then asks the user
+to approve a per-app limit up to 100 GB (no disk space is reserved).
+
+CAS tracks download, installation, app-launch, background-service, and
+plugin jobs in Settings > Jobs. Running jobs are yellow, failed jobs red,
+successful jobs green, and paused/stopped/scheduled jobs gray. Plugins can use
+`CAS.jobs.create`, `update`, `complete`, `fail`, and `stop` to report task
+progress, and `CAS.jobs.schedule({ name, method, args, intervalMs })` to run a
+plugin method on a timer while CAS is active. Scheduled jobs are re-registered
+when the plugin starts after a CAS restart.
 
 The **Settings app** (gear icon in the shell) lists every installed app
 and plugin with checkboxes for each permission, backed by the same
@@ -127,16 +161,25 @@ double-clicked `.hpk` that triggers the very first load would have its
 launch params silently discarded by the isolation reload itself.
 
 The browser-native preview layer uses `/apps/[appId]/index.html` as a
-virtual mount point for each offline app. The service worker routes those
-requests to the correct `cas-app-[appId]-v1` cache bucket, falls back to
-`index.html` for SPA-style deep links, and stamps the COOP/COEP headers on
-every same-origin response so the shell keeps its isolation guarantees.
+virtual mount point for each offline app. The service worker streams each
+requested file from the persisted `casf` folder handle, sends `no-store`
+headers, supports byte ranges, and falls back to the app's `index.html` for
+SPA-style deep links. Installed app files are not duplicated into browser
+Cache Storage; old `cas-app-*` caches are purged before launching apps. The
+popup host stays at `about:blank`, while its same-origin iframe uses the
+virtual app route needed for filesystem streaming. Legacy `assets.zip` files
+are extracted into the app folder on launch and removed after successful
+extraction.
 
 ## Launcher, Settings and account backup
 
-The launcher has a searchable app grid, drag-to-reorder support, a date
-header and a direct Store entry. Settings and Store open in separate CAS
-windows. Settings includes app uninstall and
+The launcher has a searchable app grid, drag-to-reorder support, built-in
+Files and Camera apps, and a direct Store entry. Files browses
+`casf/CAS/userspace` in its own white-and-yellow window; Camera opens in its
+own monochrome capture window and saves photos to `casf/CAS/userspace/photos`.
+Installations run without blocking the app grid, and Settings > Jobs
+shows progress, download controls, and recent storage cleanup. Settings and
+Store open in separate CAS windows. Settings includes app uninstall and
 signed updates, permission controls, a local profile, theme/wallpaper/
 cursor choices, and a CAS-only welcome lock screen. These appearance and
 profile settings affect CAS in this browser; the web app cannot change
@@ -155,8 +198,10 @@ the current CAS hostname must first be added by the JXO site owner.
 Settings lists an **Uninstall** button next to each app/plugin's
 permissions. It stops any running background worker first, then removes
 every directory that app/plugin's install wrote (`CAS/apps/[id]`,
-`CAS/apps/assets/[id]`, `CAS/apps/localstorage/[id]`, `CAS/bws/[id]` for an
-app; `CAS/apis/plugins/[id]`, `CAS/bws/plugins/[id]` for a plugin), and
+`CAS/apps/assets/[id]`, `CAS/apps/runtime/[id]`,
+`CAS/apps/localstorage/[id]`, `CAS/bws/[id]` for an app, plus its private
+`CAS/apps/storage/[id]` storage; `CAS/apis/plugins/[id]`,
+`CAS/bws/plugins/[id]` for a plugin), and
 drops its registry entry last — so a failure partway through still leaves
 the app visible rather than silently orphaned on disk. See `src/uninstall.js`.
 
@@ -166,15 +211,15 @@ This is meant to run as an open ecosystem — third-party `.hpk`/`.casplugin`
 authors, not just a trusted first party — so the things worth calling out
 explicitly:
 
-- **`CAS.fs.modify` blocks the entire `CAS/` tree**, not just the obviously
-  sensitive subfolders. An app that could still reach `CAS/apps/index.json`
+- **`CAS.fs.modify` blocks the `CAS/` tree**. An app that
+  could still reach `CAS/apps/index.json`
   could rewrite its own (or another app's) granted permissions, which would
-  make the whole permission system pointless.
+  make the whole permission system pointless. App-private writes go through
+  the bridge and are restricted to the caller's own `CAS/apps/storage/[appname]/` folder.
 - **Path traversal is rejected, not clamped**, both in `CAS.fs.modify`
-  (`cas-perms-bridge.js`) and when extracting `assets.zip` (checked once at
-  package time in `hpk-installer.js`, and again when the offline cache is
-  staged in `offline-runtime.js`, since the zip is a plain file on disk
-  between those two moments). A path that tries to climb above its root is
+  (`cas-perms-bridge.js`) and while extracting `assets.zip` in
+  `offline-runtime.js`. App URLs are decoded and checked before the service
+  worker reads a path from disk. A path that tries to climb above its root is
   dropped outright rather than silently reinterpreted.
 - **Dialog content is HTML-escaped.** Manifest fields like an app's `name`
   are attacker-controlled strings that end up in the CAS shell's own
@@ -185,8 +230,9 @@ explicitly:
   plugin's `api.js` source — can't leak to wherever a reused window happens
   to navigate next.
 - **Size caps** on the number and decompressed size of packaged asset
-  entries, plus individual `CAS.fs.modify` writes, guard against zip bombs
-  and simple disk-fill DoS. There is no total `.hpk` archive-size limit.
+  entries, individual legacy filesystem writes, and the default 5 GB per-app
+  storage quota guard against zip bombs and disk-fill DoS. There is no
+  total `.hpk` archive-size limit.
 - **Update signatures are non-negotiable**: no `publicKey` pinned at install
   means no auto-update path exists for that app at all — there's no
   "unsigned but allowed" tier.

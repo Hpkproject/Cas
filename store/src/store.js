@@ -1,5 +1,12 @@
-import { installHpk } from "../../src/hpk-installer.js";
-import { announceAppRegistryChange } from "../../src/app-registry-events.js";
+import {
+  createInstallJob,
+  failInstallJob,
+  listInstallJobs,
+  pauseInstallJob,
+  resumeInstallJob,
+  startBackgroundDownload,
+  subscribeToInstallJobs,
+} from "../../src/install-jobs.js";
 
 const catalogUrl = new URL("../apps.json", import.meta.url);
 const storeBase = new URL("../", import.meta.url);
@@ -91,7 +98,52 @@ function createAppCard(app) {
   installButton.type = "button";
   installButton.textContent = "Install app";
   installButton.disabled = typeof app.hpk !== "string" || app.hpk.length === 0;
+  const catalogId = String(app.id ?? "");
+  const currentJob = catalogId && listInstallJobs().find((job) => job.catalogId === catalogId);
+  if (currentJob) {
+    installButton.dataset.jobId = currentJob.id;
+    if (currentJob.status === "complete") {
+      installButton.textContent = "Installed";
+      installButton.disabled = true;
+    } else if (currentJob.status === "paused") {
+      installButton.textContent = "Resume download";
+      installButton.title = currentJob.detail;
+    } else if (currentJob.status === "running") {
+      installButton.textContent = currentJob.phase;
+      installButton.disabled = true;
+      if (isDownloadingPhase(currentJob.phase)) {
+        startBackgroundDownloadForApp(app, currentJob.id).catch((error) => {
+          failInstallJob(currentJob.id, error);
+          console.error("[CAS Store] couldn't resume background download:", error);
+        });
+      }
+    } else if (currentJob.status === "failed") {
+      installButton.textContent = "Try again";
+      installButton.title = currentJob.detail;
+    }
+  }
   installButton.addEventListener("click", () => installFromCatalog(app, installButton));
+  subscribeToInstallJobs((jobs) => {
+    const job = jobs.find((entry) => entry.id === installButton.dataset.jobId);
+    if (!job) return;
+    if (job.status === "complete") {
+      installButton.textContent = "Installed";
+      installButton.disabled = true;
+    } else if (job.status === "failed" || job.status === "cancelled") {
+      installButton.textContent = job.status === "failed" ? "Install failed" : "Install app";
+      installButton.disabled = false;
+      if (job.detail) installButton.title = job.detail;
+    } else if (job.status === "paused") {
+      installButton.textContent = "Resume download";
+      installButton.disabled = false;
+      installButton.title = job.detail;
+    } else {
+      installButton.textContent = job.progress === null
+        ? job.phase
+        : `${job.phase} ${job.progress}%`;
+      installButton.disabled = true;
+    }
+  });
   actions.append(installButton);
   if (app.updateUrl) actions.append(createUpdateButton(app));
 
@@ -135,27 +187,54 @@ function createUpdateButton(app) {
 
 async function installFromCatalog(app, button) {
   if (!app?.hpk) return;
-  button.disabled = true;
-  button.textContent = "Installing...";
-  button.removeAttribute("title");
-  try {
-    const sourceUrl = new URL(app.hpk, storeBase).href;
-    const response = await fetch(sourceUrl, { credentials: "same-origin" });
-    if (!response.ok) throw new Error(`HPK request failed (${response.status}).`);
-    const blob = await response.blob();
-    const file = new File([blob], `${app.id || "app"}.hpk`, { type: "application/octet-stream" });
-    const installed = await installHpk(file, { sourceUrl });
-    if (installed) {
-      button.textContent = "Installed";
-      announceAppRegistryChange();
+  const sourceUrl = new URL(app.hpk, storeBase).href;
+  const catalogId = String(app.id ?? "");
+  const existingJob = catalogId && listInstallJobs().find((job) =>
+    job.catalogId === catalogId && (job.status === "running" || job.status === "paused")
+  );
+  if (existingJob) {
+    button.dataset.jobId = existingJob.id;
+    if (existingJob.status === "running") {
+      button.textContent = existingJob.phase;
+      button.disabled = true;
       return;
     }
-    button.textContent = "Install app";
+  }
+  const jobId = existingJob?.id ?? createInstallJob(app.name || app.id || "App", "Starting download", {
+    catalogId,
+    category: "download",
+  });
+  button.dataset.jobId = jobId;
+  button.disabled = true;
+  button.textContent = existingJob ? "Resuming download..." : "Starting download...";
+  button.removeAttribute("title");
+  if (existingJob) resumeInstallJob(jobId);
+  try {
+    await startBackgroundDownloadForApp(app, jobId);
   } catch (error) {
+    if (existingJob) pauseInstallJob(jobId, error);
+    else failInstallJob(jobId, error);
     console.error("[CAS Store] installation failed:", error);
     button.textContent = "Install failed";
+    button.disabled = false;
     button.title = error.message;
-  } finally {
-    button.disabled = button.textContent === "Installed";
   }
+}
+
+function isDownloadingPhase(phase) {
+  return phase === "Starting download" ||
+    phase === "Checking resumable download" ||
+    phase === "Downloading package" ||
+    phase.startsWith("Retrying ");
+}
+
+function startBackgroundDownloadForApp(app, jobId) {
+  const id = String(app.id || "app").replace(/[^a-zA-Z0-9._-]/g, "-");
+  return startBackgroundDownload({
+    jobId,
+    name: app.name || app.id || "App",
+    url: new URL(app.hpk, storeBase).href,
+    filename: `${id}.hpk`,
+    catalogId: String(app.id ?? ""),
+  });
 }

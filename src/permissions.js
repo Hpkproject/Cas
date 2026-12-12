@@ -2,9 +2,10 @@
  * permissions.js
  * -----------------------------------------------------------------------
  * Apps (and plugins) declare the CAS-level permissions they need in their
- * manifest: "notif" (send notifications via CAS.notify), "filesystem"
- * (read/write via CAS.fs.modify), and "background_workers" (run a
- * persistent worker started at CAS boot). Declared permissions are shown
+ * manifest: "notif" (send notifications via CAS.notify), "app_storage"
+ * (private read/write storage), legacy "filesystem" access, and
+ * "background_workers" (run a persistent worker started at CAS boot).
+ * Declared permissions are shown
  * as a consent list at install time; anything an app calls at runtime
  * without having declared it triggers a one-off runtime prompt instead,
  * mirroring how browsers handle undeclared permission requests.
@@ -21,6 +22,8 @@ export function escapeHtml(text) {
 export const PERMISSIONS = {
   NOTIF: "notif",
   FILESYSTEM: "filesystem",
+  APP_STORAGE: "app_storage",
+  USERSPACE_WRITE: "userspace_write",
   BACKGROUND_WORKERS: "background_workers",
 };
 
@@ -30,8 +33,16 @@ export const PERMISSION_COPY = {
     desc: "Show notifications on your behalf via CAS.",
   },
   [PERMISSIONS.FILESYSTEM]: {
-    label: "Modify files",
-    desc: "Read and write files inside your CAS storage folder.",
+    label: "Full casf access (legacy)",
+    desc: "Read and write most files in the CAS storage folder. Prefer app storage or a user-selected folder.",
+  },
+  [PERMISSIONS.APP_STORAGE]: {
+    label: "App storage",
+    desc: "Read and write this app's private files, with a 5 GB default limit. The app can ask you to approve more.",
+  },
+  [PERMISSIONS.USERSPACE_WRITE]: {
+    label: "Write to selected userspace folders",
+    desc: "Write only in folders you explicitly selected in casf/CAS/userspace.",
   },
   [PERMISSIONS.BACKGROUND_WORKERS]: {
     label: "Run in the background",
@@ -42,7 +53,9 @@ export const PERMISSION_COPY = {
 /** Pulls the (possibly empty) list of valid permission ids off a manifest. */
 export function declaredPermissions(manifest) {
   const raw = manifest.permissions ?? [];
-  return raw.filter((p) => Object.values(PERMISSIONS).includes(p));
+  return raw.filter((p) =>
+    p !== PERMISSIONS.USERSPACE_WRITE && Object.values(PERMISSIONS).includes(p)
+  );
 }
 
 /**
@@ -56,6 +69,14 @@ export function showPermissionDialog({ name, icon, requested }) {
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
     dialog.className = "cas-dialog";
+    let settled = false;
+    const finish = (granted) => {
+      if (settled) return;
+      settled = true;
+      dialog.close();
+      dialog.remove();
+      resolve(granted);
+    };
     const rows = requested
       .map(
         (perm) => `
@@ -92,9 +113,11 @@ export function showPermissionDialog({ name, icon, requested }) {
             .map((el) => el.dataset.perm)
         );
       }
-      dialog.close();
-      dialog.remove();
-      resolve(granted);
+      finish(granted);
+    });
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finish(new Set());
     });
 
     document.body.appendChild(dialog);
@@ -112,6 +135,14 @@ export function showRuntimePermissionPrompt(appName, permission) {
     const copy = PERMISSION_COPY[permission];
     const dialog = document.createElement("dialog");
     dialog.className = "cas-dialog";
+    let settled = false;
+    const finish = (allowed) => {
+      if (settled) return;
+      settled = true;
+      dialog.close();
+      dialog.remove();
+      resolve(allowed);
+    };
     dialog.innerHTML = `
       <div class="cas-dialog__body">
         <h2 class="cas-dialog__title">${escapeHtml(appName)}</h2>
@@ -125,9 +156,11 @@ export function showRuntimePermissionPrompt(appName, permission) {
     dialog.addEventListener("click", (e) => {
       const action = e.target?.dataset?.action;
       if (!action) return;
-      dialog.close();
-      dialog.remove();
-      resolve(action === "allow");
+      finish(action === "allow");
+    });
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finish(false);
     });
     document.body.appendChild(dialog);
     dialog.showModal();
@@ -189,6 +222,7 @@ export async function revokePermission(appId, permission) {
   const entry = registry.find((e) => matchesId(e, appId));
   if (!entry) return;
   entry.permissions = (entry.permissions ?? []).filter((p) => p !== permission);
+  if (permission === PERMISSIONS.USERSPACE_WRITE) entry.userSpaceAccess = [];
   await fs.writeFile(path, JSON.stringify(registry, null, 2));
 }
 
@@ -205,12 +239,15 @@ export async function listPermissionSubjects() {
       name: e.name,
       kind: "app",
       permissions: new Set(e.permissions ?? []),
+      userSpaceAccess: e.userSpaceAccess ?? [],
+      storageQuotaBytes: e.storageQuotaBytes ?? 5_000_000_000,
     }));
   const plugins = (pluginsRaw ? JSON.parse(pluginsRaw) : []).map((e) => ({
     appId: `plugin:${e.pluginId}`,
     name: e.name,
     kind: "plugin",
     permissions: new Set(e.permissions ?? []),
+    userSpaceAccess: [],
   }));
   return [...apps, ...plugins];
 }

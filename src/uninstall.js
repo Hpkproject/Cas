@@ -14,14 +14,30 @@ import { stopAppWorker, stopPluginWorker } from "./bw-manager.js";
 
 /** Removes everything an offline/online app's install wrote, and its registry entry. */
 export async function uninstallApp(appId) {
-  stopAppWorker(appId);
+  const uninstall = async () => {
+    const registryPath = ["CAS", "apps", "index.json"];
+    const raw = await fs.readText(registryPath);
+    const registry = raw ? JSON.parse(raw) : [];
+    stopAppWorker(appId);
 
-  await fs.removeEntry(["CAS", "apps", appId], { recursive: true });
-  await fs.removeEntry(["CAS", "apps", "assets", appId], { recursive: true });
-  await fs.removeEntry(["CAS", "apps", "localstorage", appId], { recursive: true });
-  await fs.removeEntry(["CAS", "bws", appId], { recursive: true });
+    await fs.removeEntry(["CAS", "apps", appId], { recursive: true });
+    if (/^[a-z0-9-]+$/.test(appId)) {
+      await fs.removeEntry(["CAS", "apps", "storage", appId], { recursive: true });
+      await fs.removeEntry(["CAS", "apps", "runtime", appId], { recursive: true });
+    }
+    await fs.removeEntry(["CAS", "apps", "assets", appId], { recursive: true });
+    await fs.removeEntry(["CAS", "apps", "localstorage", appId], { recursive: true });
+    await fs.removeEntry(["CAS", "bws", appId], { recursive: true });
 
-  await removeRegistryEntry(["CAS", "apps", "index.json"], (e) => (e.appId ?? e.name) === appId);
+    if (raw) {
+      const filtered = registry.filter((entry) => (entry.appId ?? entry.name) !== appId);
+      await fs.writeFile(registryPath, JSON.stringify(filtered, null, 2));
+    }
+  };
+  if (navigator.locks?.request) {
+    return navigator.locks.request(`cas-app-storage:${appId}`, { mode: "exclusive" }, uninstall);
+  }
+  return uninstall();
 }
 
 /** Removes everything a .casplugin's install wrote, and its registry entry. */

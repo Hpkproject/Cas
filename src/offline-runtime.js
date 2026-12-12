@@ -1,9 +1,9 @@
 /**
  * offline-runtime.js
  * -----------------------------------------------------------------------
- * Browser-native offline app runtime. Takes an installed app's files,
- * stages them into a per-app Cache Storage bucket, and opens a preview
- * shell that hosts the app in an iframe at /apps/[appId]/index.html.
+ * Browser-native offline app runtime. Serves installed files from CAS's
+ * filesystem storage and opens a preview shell that hosts the app in an
+ * iframe at /apps/[appId]/index.html.
  * -----------------------------------------------------------------------
  */
 
@@ -12,11 +12,16 @@ import { loadPersistedStorage, buildStorageSyncScript } from "./storage-sync.js"
 import { CAS_PERMS_CLIENT_SRC } from "./cas-perms-client.js";
 import { attachBridge } from "./cas-perms-bridge.js";
 import { openZip } from "./zip-reader.js";
+import {
+  completeInstallJob,
+  createInstallJob,
+  failInstallJob,
+  updateInstallJob,
+} from "./install-jobs.js";
 
-const APP_CACHE_PREFIX = "cas-app-";
-const APP_CACHE_VERSION = "v9";
 const APP_INDEX_PATH = "index.html";
-const CACHE_WRITE_CONCURRENCY = 6;
+const APP_SOURCE_INDEX_PATH = ["CAS", "apps", "runtime"];
+const RESERVED_APP_IDS = new Set(["assets", "localstorage", "runtime", "storage"]);
 
 function appUrlPrefix() {
   const base = new URL("../", import.meta.url).pathname.replace(/\/$/, "");
@@ -28,32 +33,33 @@ function formatDuration(seconds) {
   return `${Math.floor(seconds / 60)}m ${Math.ceil(seconds % 60)}s`;
 }
 
-export function appCacheName(appId) {
-  return `${APP_CACHE_PREFIX}${appId}-${APP_CACHE_VERSION}`;
-}
-
-async function clearAppCaches(appId) {
-  const prefix = `${APP_CACHE_PREFIX}${appId}-`;
-  const names = await caches.keys();
-  await Promise.all(
-    names
-      .filter((name) => name.startsWith(prefix))
-      .map((name) => caches.delete(name))
-  );
-}
-
 /**
- * Launches one installed offline app by ensuring its cache namespace is
- * hydrated, then opening a same-origin popup shell that mounts the app in
- * an iframe.
+ * Launches an installed app after preparing only its small HTML shell.
+ * The service worker streams all app files directly from CAS storage.
  */
 export async function launchOfflineApp(app) {
   const started = performance.now();
+  const jobId = createInstallJob(app.name, "Opening app", {
+    category: "launch",
+    appId: app.appId,
+    progress: 0,
+  });
   console.info(`[CAS] launching "${app.name}": opening app window`);
-  const appWindow = window.open("", `cas-app-${app.appId}`, "popup,width=1024,height=768");
+  let appWindow;
+  try {
+    appWindow = window.open("", `cas-app-${app.appId}`, "popup,width=1024,height=768");
+  } catch (error) {
+    failInstallJob(jobId, error);
+    throw error;
+  }
   if (!appWindow) {
+    failInstallJob(jobId, new Error("The browser blocked the app window."));
     throw new Error("The browser blocked the app window. Allow pop-ups for this site and try again.");
   }
+  let launchCompleted = false;
+  appWindow.addEventListener("pagehide", () => {
+    if (!launchCompleted) failInstallJob(jobId, new Error("The app window closed before its launch completed."));
+  }, { once: true });
 
   appWindow.document.open();
   appWindow.document.write(buildShellDocument(app.name));
@@ -61,59 +67,111 @@ export async function launchOfflineApp(app) {
   appWindow.document.title = app.name;
 
   try {
-    console.info(`[CAS] launching "${app.name}": preparing app files`);
-    await ensureOfflineAppCache(app);
+    await ensureAppFileServingWorker();
+    await clearLegacyAppCaches();
+    updateInstallJob(jobId, "Preparing app", 25, "Loading the app shell from CAS storage");
+    await prepareOfflineApp(app, (completed, total) => {
+      updateInstallJob(
+        jobId,
+        "Unpacking legacy app assets",
+        25 + Math.floor(completed / total * 55),
+        `${completed} of ${total} files`
+      );
+    });
     console.info(`[CAS] launching "${app.name}": ready after ${formatDuration((performance.now() - started) / 1000)}`);
-    mountPreview(appWindow, app);
+    updateInstallJob(jobId, "Opening app window", 90, "App files are streamed from CAS storage");
+    mountPreview(appWindow, app, () => {
+      launchCompleted = true;
+      completeInstallJob(jobId, "App launched");
+    });
     return appWindow;
   } catch (err) {
+    failInstallJob(jobId, err);
     appWindow.document.body.textContent = `Could not launch ${app.name}: ${err.message}`;
     throw err;
   }
 }
 
-/**
- * Rebuilds an app's cache namespace from the files currently on disk.
- * Used both at install time and when launching, so evicted caches can be
- * restored without any network dependency.
- */
-export async function ensureOfflineAppCache(app) {
-  const started = performance.now();
-  const existingCache = await caches.open(appCacheName(app.appId));
-  if (await existingCache.match(appRequest(app.appId, APP_INDEX_PATH))) {
-    console.info(`[CAS] launch load "${app.name}": reusing existing app cache`);
-    return;
-  }
-  console.info(`[CAS] launch load "${app.name}": reading shell`);
-  const appDir = await fs.getDir(["CAS", "apps", app.appId]);
-  const indexHtmlFile = await (await appDir.getFileHandle(APP_INDEX_PATH)).getFile();
-  const indexHtml = await indexHtmlFile.text();
+async function clearLegacyAppCaches() {
+  const legacyCaches = (await caches.keys()).filter((name) => name.startsWith("cas-app-"));
+  if (!legacyCaches.length) return;
 
-  let iconBlob = null;
-  try {
-    const iconFile = await (await appDir.getFileHandle("icon.png")).getFile();
-    iconBlob = iconFile;
-  } catch {
-    iconBlob = null;
+  await Promise.all(legacyCaches.map((name) => caches.delete(name)));
+  const remaining = (await caches.keys()).filter((name) => name.startsWith("cas-app-"));
+  if (remaining.length) {
+    throw new Error(`Could not remove legacy app caches: ${remaining.join(", ")}.`);
   }
+  console.info(`[CAS] removed ${legacyCaches.length} legacy app cache${legacyCaches.length === 1 ? "" : "s"}.`);
+}
 
-  const assetEntries = await readAssetEntriesFromDisk(app.appId);
-  console.info(`[CAS] launch load "${app.name}": found ${assetEntries.length} files`);
-  const storageSnapshot = await loadPersistedStorage(app.appId);
-  await stageOfflineAppCache({
-    appId: app.appId,
-    indexHtml,
-    iconBlob,
-    assetEntries,
-    storageSnapshot,
-    logLabel: app.name,
+async function ensureAppFileServingWorker() {
+  if (!("serviceWorker" in navigator)) {
+    throw new Error("Offline apps need the CAS service worker to stream files from CAS storage.");
+  }
+  const scriptUrl = new URL("../service-worker.js?v=26", import.meta.url).href;
+  const scope = new URL("../", import.meta.url).pathname;
+  const registration = await navigator.serviceWorker.register(scriptUrl, {
+    scope,
+    updateViaCache: "none",
   });
-  console.info(`[CAS] launch load "${app.name}": finished in ${formatDuration((performance.now() - started) / 1000)}`);
+  const isExpectedWorker = (worker) => {
+    if (!worker) return false;
+    const actualUrl = new URL(worker.scriptURL);
+    const expectedUrl = new URL(scriptUrl);
+    return actualUrl.origin === expectedUrl.origin &&
+      actualUrl.pathname === expectedUrl.pathname &&
+      actualUrl.searchParams.get("v") === expectedUrl.searchParams.get("v");
+  };
+  if (isExpectedWorker(registration.active)) return;
+
+  await registration.update();
+  await new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      reject(new Error("CAS's filesystem app service worker did not become active. Reload CAS and try again."));
+    }, 60000);
+    let installingWorker = registration.installing;
+    const check = () => {
+      if (isExpectedWorker(registration.active)) {
+        cleanup();
+        resolve();
+        return;
+      }
+      if (installingWorker?.state === "redundant") {
+        cleanup();
+        reject(new Error("CAS's filesystem app service worker failed to install."));
+      }
+    };
+    const watchInstalling = () => {
+      installingWorker = registration.installing || installingWorker;
+      installingWorker?.addEventListener("statechange", check);
+      check();
+    };
+    const cleanup = () => {
+      window.clearTimeout(timeout);
+      registration.removeEventListener("updatefound", watchInstalling);
+    };
+    registration.addEventListener("updatefound", watchInstalling);
+    watchInstalling();
+  });
 }
 
 /**
- * Writes an app archive's files directly into the selected CAS folder.
- * Cache API staging is deferred until the app is launched.
+ * Refreshes the shell with this app's current filesystem-backed localStorage.
+ */
+export async function prepareOfflineApp(app, onProgress = () => {}) {
+  if (RESERVED_APP_IDS.has(app.appId)) {
+    throw new Error(`App ID "${app.appId}" conflicts with a CAS storage directory.`);
+  }
+  await unpackLegacyAssets(app.appId, onProgress);
+  const sourceIndex = await readSourceIndex(app.appId);
+  const storageSnapshot = await loadPersistedStorage(app.appId);
+  const preparedIndex = injectAppShell(sourceIndex, app.appId, storageSnapshot);
+  await fs.writeFile(["CAS", "apps", app.appId, APP_INDEX_PATH], preparedIndex);
+}
+
+/**
+ * Extracts an app archive directly into the selected CAS folder.
  */
 export async function stageOfflineAppFromArchive(app, zip, iconBlob, onProgress = () => {}) {
   const manifestIndex = zip.file(APP_INDEX_PATH);
@@ -131,102 +189,11 @@ export async function stageOfflineAppFromArchive(app, zip, iconBlob, onProgress 
     assetEntries,
     onProgress,
   });
-  console.info(`[CAS] installed "${app.appId}" directly into the CAS storage folder; Cache API staging deferred until launch.`);
-}
-
-async function stageOfflineAppCache({ appId, indexHtml, iconBlob, assetEntries, storageSnapshot, onProgress = () => {}, logLabel = appId }) {
-  await clearAppCaches(appId);
-  if (navigator.storage?.persist) {
-    try {
-      const persistent = await navigator.storage.persist();
-      console.info(`[CAS] persistent browser storage for "${appId}": ${persistent ? "enabled" : "not granted"}`);
-    } catch (err) {
-      console.warn(`[CAS] could not request persistent storage for "${appId}":`, err);
-    }
-  }
-  if (navigator.storage?.estimate) {
-    const estimate = await navigator.storage.estimate();
-    const used = estimate.usage ?? 0;
-    const quota = estimate.quota ?? 0;
-    console.info(
-      `[CAS] storage before caching "${appId}": ${formatBytes(used)} used of ${formatBytes(quota)} quota`
-    );
-  }
-  const cache = await caches.open(appCacheName(appId));
-
-  try {
-    const stampedIndex = injectAppShell(indexHtml, appId, storageSnapshot ?? {});
-    await cache.put(
-      appRequest(appId, APP_INDEX_PATH),
-      responseFromText(stampedIndex, "text/html; charset=utf-8")
-    );
-
-    if (iconBlob) {
-      await cache.put(
-        appRequest(appId, "icon.png"),
-        responseFromBlob(iconBlob, "image/png")
-      );
-    }
-
-    let cursor = 0;
-    let completed = 0;
-    const writeWorker = async () => {
-      while (cursor < assetEntries.length) {
-        const index = cursor++;
-        const entry = assetEntries[index];
-        const urlPath = `${appUrlPrefix()}/${appId}/${entry.path}`;
-        try {
-          const bytes = await readAssetBytes(entry);
-          await cache.put(
-            new Request(urlPath, { method: "GET" }),
-            responseFromBytes(bytes, guessMimeType(entry.path))
-          );
-        } catch (err) {
-          if (err?.name === "QuotaExceededError" || /quota exceeded/i.test(String(err?.message))) throw err;
-          console.error(`[CAS] skipped unreadable asset "${entry.path}"; continuing launch:`, err);
-        }
-        completed += 1;
-        onProgress(completed, assetEntries.length || 1);
-        if (completed === 1 || completed % 25 === 0 || completed === assetEntries.length) {
-          console.info(`[CAS] launch load "${logLabel}": cached ${completed}/${assetEntries.length} files`);
-        }
-      }
-    };
-    await Promise.all(
-      Array.from(
-        { length: Math.min(CACHE_WRITE_CONCURRENCY, assetEntries.length) },
-        () => writeWorker()
-      )
-    );
-  } catch (err) {
-    await caches.delete(appCacheName(appId));
-    if (err?.name === "QuotaExceededError" || /quota exceeded/i.test(String(err?.message))) {
-      const estimate = navigator.storage?.estimate ? await navigator.storage.estimate() : null;
-      const used = estimate?.usage ?? 0;
-      const quota = estimate?.quota ?? 0;
-      console.error(
-        `[CAS] browser storage quota reached while caching "${appId}" ` +
-        `(${formatBytes(used)} used of ${formatBytes(quota)} quota). ` +
-        "Free disk space does not increase this per-site browser quota.",
-        err
-      );
-      await persistAppFilesToDisk({
-        appId,
-        indexHtml,
-        iconBlob,
-        assetEntries,
-        onProgress,
-      });
-      console.warn(
-        `[CAS] Cache API quota reached for "${appId}"; app files were written directly to the CAS storage folder.`
-      );
-      return;
-    }
-    throw err;
-  }
+  console.info(`[CAS] installed "${app.appId}" directly into the CAS storage folder.`);
 }
 
 async function persistAppFilesToDisk({ appId, indexHtml, iconBlob, assetEntries, onProgress }) {
+  await fs.writeFile([...APP_SOURCE_INDEX_PATH, appId, "index.html"], indexHtml);
   await fs.writeFile(["CAS", "apps", appId, "index.html"], injectAppShell(indexHtml, appId, {}));
   if (iconBlob) {
     await fs.writeFile(["CAS", "apps", appId, "icon.png"], iconBlob);
@@ -245,13 +212,18 @@ async function persistAppFilesToDisk({ appId, indexHtml, iconBlob, assetEntries,
       continue;
     }
     try {
-      const bytes = await readAssetBytes(entry);
-      await fs.writeFile(
-        ["CAS", "apps", appId, ...pathSegments],
-        new Blob([bytes], { type: guessMimeType(entry.path) })
-      );
+      if (entry.zipEntry?.stream) {
+        await fs.writeFileStream(["CAS", "apps", appId, ...pathSegments], entry.zipEntry.stream());
+      } else {
+        const bytes = await readAssetBytes(entry);
+        await fs.writeFile(
+          ["CAS", "apps", appId, ...pathSegments],
+          new Blob([bytes], { type: guessMimeType(entry.path) })
+        );
+      }
     } catch (err) {
       console.error(`[CAS] could not write asset "${entry.path}" directly to CAS storage; continuing:`, err);
+      throw err;
     }
     onProgress(index + 1, assetEntries.length || 1);
   }
@@ -261,6 +233,75 @@ async function readAssetBytes(entry) {
   if (entry.zipEntry) return new Uint8Array(await entry.zipEntry.async("uint8array"));
   if (entry.fileHandle) return new Uint8Array(await (await entry.fileHandle.getFile()).arrayBuffer());
   return entry.bytes;
+}
+
+async function readSourceIndex(appId) {
+  const sourcePath = [...APP_SOURCE_INDEX_PATH, appId, APP_INDEX_PATH];
+  const savedSource = await fs.readText(sourcePath);
+  if (savedSource !== null) return savedSource;
+
+  const installedIndex = await fs.readText(["CAS", "apps", appId, APP_INDEX_PATH]);
+  if (installedIndex === null) throw new Error(`Installed app "${appId}" is missing index.html.`);
+  const source = stripAppShell(installedIndex, appId);
+  await fs.writeFile(sourcePath, source);
+  return source;
+}
+
+async function unpackLegacyAssets(appId, onProgress) {
+  const archivePath = ["CAS", "apps", "assets", appId, "assets.zip"];
+  const archive = await fs.readFile(archivePath);
+  if (!archive) return;
+
+  const zip = await openZip(archive);
+  const entries = collectAssetEntriesFromZip(zip, appId);
+  for (const [index, entry] of entries.entries()) {
+    const segments = safeStorageSegments(entry.path);
+    if (!segments) {
+      throw new Error(`Legacy app asset path cannot be stored safely: ${entry.path}`);
+    }
+    const target = ["CAS", "apps", appId, ...segments];
+    let existing;
+    try {
+      existing = await fs.readFile(target);
+    } catch (error) {
+      if (error?.name !== "TypeMismatchError") throw error;
+    }
+    if (!existing) {
+      if (entry.zipEntry?.stream) {
+        await fs.writeFileStream(target, entry.zipEntry.stream());
+      } else {
+        const bytes = await readAssetBytes(entry);
+        await fs.writeFile(target, new Blob([bytes], { type: guessMimeType(entry.path) }));
+      }
+    }
+    onProgress(index + 1, entries.length || 1);
+  }
+  await fs.removeEntry(archivePath);
+  console.info(`[CAS] unpacked legacy app assets into CAS storage for "${appId}" and removed assets.zip`);
+}
+
+function stripAppShell(html, appId) {
+  const appBase = `${appUrlPrefix()}/${appId}/`;
+  const injectedMarkers = [
+    "data-cas-shell=",
+    "Offline apps cannot register service workers managed by CAS.",
+    "cas:localstorage-sync",
+    "var isWorkerContext = typeof window === \"undefined\";",
+    "function normalizeAppRoute",
+  ];
+  return String(html)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (script) =>
+      injectedMarkers.some((marker) => script.includes(marker)) ? "" : script
+    )
+    .replace(new RegExp(`<base\\b[^>]*href=["']${escapeRegExp(appBase)}["'][^>]*>`, "gi"), "")
+    .replace(
+      new RegExp(`<link\\b[^>]*href=["']${escapeRegExp(`${appBase}icon.png`)}["'][^>]*>`, "gi"),
+      ""
+    );
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function shouldSkipDirectAsset(path) {
@@ -285,42 +326,56 @@ function safeStorageSegments(path) {
   });
 }
 
-function formatBytes(bytes) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "unknown";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = units[0];
-  for (const next of units.slice(1)) {
-    if (value < 1024) break;
-    value /= 1024;
-    unit = next;
-  }
-  return `${value.toFixed(1)} ${unit}`;
-}
-
 function injectAppShell(indexHtml, appId, storageSnapshot) {
   const baseTag = `<base href="${appUrlPrefix()}/${appId}/">`;
   const faviconTag = `<link rel="icon" type="image/png" href="${appUrlPrefix()}/${appId}/icon.png">`;
-  const storageScript = buildStorageSyncScript(storageSnapshot);
-  const casScript = `<script>${CAS_PERMS_CLIENT_SRC}</script>`;
+  const storageScript = buildStorageSyncScript(storageSnapshot)
+    .replace("<script>", '<script data-cas-shell="storage">');
+  const casScript = `<script data-cas-shell="api">${CAS_PERMS_CLIENT_SRC}</script>`;
   const appNavigationScript = buildAppNavigationScript(appId);
 
+  const serviceWorkerGuard = buildServiceWorkerGuardScript();
   const headSnippets = `${baseTag}\n${faviconTag}\n${storageScript}\n${casScript}\n${appNavigationScript}`;
   let html = rewriteAssetUrls(indexHtml, appId);
-  html = html.includes("</head>")
-    ? html.replace("</head>", `  ${headSnippets}\n</head>`)
-    : `${headSnippets}\n${html}`;
+  if (/<!doctype[^>]*>/i.test(html)) {
+    html = html.replace(/<!doctype[^>]*>/i, (doctype) => `${doctype}\n${serviceWorkerGuard}`);
+  } else {
+    html = `${serviceWorkerGuard}\n${html}`;
+  }
+  if (/<head(?:\s[^>]*)?>/i.test(html)) {
+    html = html.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}\n${headSnippets}`);
+  } else {
+    html = `${headSnippets}\n${html}`;
+  }
 
   return html;
+}
+
+function buildServiceWorkerGuardScript() {
+  return `<script data-cas-shell="guard">
+(function () {
+  if (!("serviceWorker" in navigator)) return;
+  var deny = function () {
+    return Promise.reject(new DOMException("Offline apps cannot register service workers managed by CAS.", "SecurityError"));
+  };
+  try {
+    var prototype = Object.getPrototypeOf(navigator.serviceWorker);
+    Object.defineProperty(prototype, "register", { configurable: false, writable: false, value: deny });
+  } catch (error) {
+    console.error("[CAS] could not lock app service-worker registration:", error);
+    try { navigator.serviceWorker.register = deny; } catch (_) {}
+  }
+}());
+</script>`;
 }
 
 function buildAppNavigationScript(appId) {
   const appBase = `${appUrlPrefix()}/${appId}/`;
   const baseJson = JSON.stringify(appBase);
-  return `<script>
+  return `<script data-cas-shell="navigation">
 (function () {
-  var appBase = ${baseJson};
-  var appPath = new URL(appBase, location.href).pathname;
+  var appBase = new URL(${baseJson}, location.href).href;
+  var appPath = new URL(appBase).pathname;
   var casPath = appPath.slice(0, appPath.indexOf("/apps/"));
   function openAppRoute(url, target, features) {
     var destination = normalizeAppRoute(url);
@@ -329,13 +384,13 @@ function buildAppNavigationScript(appId) {
     child.document.open();
     child.document.write("<!doctype html><title>Loading app…</title><p>Loading…</p>");
     child.document.close();
-    fetch(destination.href).then(function (response) {
+    fetch(destination).then(function (response) {
       if (!response.ok) throw new Error("HTTP " + response.status);
       return response.text();
     }).then(function (markup) {
-      var base = "<base href=\"" + appBase.replace(/"/g, "&quot;") + "\">";
+      var base = '<base href="' + appBase.replace(/"/g, "&quot;") + '">';
       child.document.open();
-      child.document.write(markup.replace(/<head(\s[^>]*)?>/i, function (head) {
+      child.document.write(markup.replace(/<head(\\s[^>]*)?>/i, function (head) {
         return head + base;
       }));
       child.document.close();
@@ -351,16 +406,12 @@ function buildAppNavigationScript(appId) {
     var destination = new URL(href, appBase);
     var before = destination.href;
     if (destination.origin === location.origin &&
-        destination.pathname.indexOf(appPath) !== 0 &&
-        destination.pathname.indexOf(casPath) === 0) {
-      destination.pathname = appPath + destination.pathname.slice(casPath.length);
-    }
-    if (destination.origin === location.origin &&
-        destination.pathname.indexOf(appPath) === 0) {
-      if (destination.pathname.endsWith("/")) {
-        destination.pathname += "index.html";
-      } else if (!/\.[^/]+$/.test(destination.pathname)) {
-        destination.pathname += "/index.html";
+        destination.pathname.indexOf(appPath) !== 0) {
+      if (casPath && (destination.pathname === casPath ||
+          destination.pathname.indexOf(casPath + "/") === 0)) {
+        destination.pathname = appPath + destination.pathname.slice(casPath.length).replace(/^\\/+/, "");
+      } else {
+        destination.pathname = appPath + destination.pathname.replace(/^\\/+/, "");
       }
     }
     if (destination.href !== before) {
@@ -396,16 +447,20 @@ function buildAppNavigationScript(appId) {
     var link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
     if (!link) return;
     var href = link.getAttribute("href");
+    var target = (link.getAttribute("target") || "").toLowerCase();
     if (!href || /^(?:[a-z][a-z0-9+.-]*:|\\/\\/|#|javascript:)/i.test(href)) return;
-    if (link.target === "_blank" || link.target === "_new") {
+    if (target === "_blank" || target === "_new") {
       event.preventDefault();
       event.stopImmediatePropagation();
       var destination = normalizeAppRoute(href);
       link.setAttribute("href", destination);
       openAppRoute(destination, "_blank", "popup");
-    } else if (href.charAt(0) === "/" && href.indexOf(appBase) !== 0 &&
-               href.indexOf("${appUrlPrefix()}/") !== 0) {
-      link.setAttribute("href", appBase + href.slice(1));
+    } else if (target === "_top" || target === "_parent") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      window.location.assign(normalizeAppRoute(href));
+    } else if (href.charAt(0) === "/") {
+      link.setAttribute("href", normalizeAppRoute(href));
     }
   }, true);
 }());
@@ -428,7 +483,7 @@ function rewriteAssetUrls(html, appId) {
     });
 }
 
-function mountPreview(appWindow, app) {
+function mountPreview(appWindow, app, onReady = () => {}) {
   const frame = appWindow.document.getElementById("cas-offline-frame");
   const status = appWindow.document.getElementById("cas-offline-status");
   const appUrl = `${appUrlPrefix()}/${app.appId}/${APP_INDEX_PATH}`;
@@ -437,6 +492,7 @@ function mountPreview(appWindow, app) {
     "load",
     () => {
       if (status) status.textContent = "";
+      onReady();
       if (frame.contentWindow) {
         attachBridge(frame.contentWindow, {
           appId: app.appId,
@@ -457,44 +513,6 @@ function mountPreview(appWindow, app) {
   });
 
   frame.src = appUrl;
-}
-
-async function readAssetEntriesFromDisk(appId) {
-  const appDir = await fs.getDir(["CAS", "apps", appId]);
-  const directEntries = await collectAssetFilesFromDirectory(
-    appDir,
-    "",
-    new Set(["index.html", "icon.png"])
-  );
-  if (directEntries.length > 0) return directEntries;
-
-  const assetsDir = await fs.getDir(["CAS", "apps", "assets", appId]);
-  try {
-    const zipHandle = await assetsDir.getFileHandle("assets.zip");
-    const zipFile = await zipHandle.getFile();
-    const zip = await openZip(zipFile);
-    return collectAssetEntriesFromZip(zip, appId);
-  } catch {
-    return [];
-  }
-}
-
-async function collectAssetFilesFromDirectory(directory, prefix, excluded = new Set()) {
-  const entries = [];
-  for await (const handle of directory.values()) {
-    const path = prefix ? `${prefix}/${handle.name}` : handle.name;
-    if (excluded.has(path)) continue;
-    if (shouldSkipDirectAsset(path)) continue;
-    if (handle.kind === "directory") {
-      entries.push(...await collectAssetFilesFromDirectory(handle, path, excluded));
-      continue;
-    }
-    entries.push({
-      path,
-      fileHandle: handle,
-    });
-  }
-  return entries;
 }
 
 function collectAssetEntriesFromZip(zip, appId) {
@@ -528,30 +546,6 @@ function collectAssetEntriesFromZip(zip, appId) {
     entries.push({ path: relativePath, zipEntry: entry });
   }
   return entries;
-}
-
-function appRequest(appId, relativePath) {
-  return new Request(`${appUrlPrefix()}/${appId}/${relativePath}`, { method: "GET" });
-}
-
-function responseFromText(text, contentType) {
-  return responseFromBody(text, contentType);
-}
-
-function responseFromBlob(blob, contentType) {
-  return responseFromBody(blob, contentType);
-}
-
-function responseFromBytes(bytes, contentType) {
-  return responseFromBody(bytes, contentType);
-}
-
-function responseFromBody(body, contentType) {
-  return new Response(body, {
-    headers: {
-      "Content-Type": contentType,
-    },
-  });
 }
 
 function guessMimeType(path) {

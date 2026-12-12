@@ -20,6 +20,7 @@ export const CAS_PERMS_CLIENT_SRC = `
 (function () {
   var isWorkerContext = typeof window === "undefined";
   var pending = new Map();
+  var jobStopHandlers = new Map();
   var nextCallId = 1;
 
   function send(msg) {
@@ -39,6 +40,21 @@ export const CAS_PERMS_CLIENT_SRC = `
 
   function onHostMessage(event) {
     var msg = event.data;
+    if (msg && msg.type === "cas:job-stop-request") {
+      var stopHandler = jobStopHandlers.get(msg.jobId);
+      Promise.resolve()
+        .then(function () {
+          if (!stopHandler) throw new Error("This plugin has no stop handler for the job.");
+          return stopHandler();
+        })
+        .then(function () {
+          send({ type: "cas:job-stop-result", stopRequestId: msg.stopRequestId, ok: true });
+        })
+        .catch(function (error) {
+          send({ type: "cas:job-stop-result", stopRequestId: msg.stopRequestId, ok: false, error: String(error && error.message || error) });
+        });
+      return;
+    }
     if (!msg || msg.type !== "cas:result") return;
     var entry = pending.get(msg.callId);
     if (!entry) return;
@@ -67,6 +83,51 @@ export const CAS_PERMS_CLIENT_SRC = `
     fs: {
       modify: function (path, content) {
         return call("fs.modify", [path, content]);
+      },
+      read: function (path) {
+        return call("fs.read", [path]);
+      },
+      list: function (path) {
+        return call("fs.list", [path || ""]);
+      },
+      requestUserSpaceAccess: function () {
+        return call("fs.requestUserSpaceAccess", []);
+      },
+      writeUserSpace: function (folderPath, filePath, content) {
+        return call("fs.writeUserSpace", [folderPath, filePath, content]);
+      },
+      requestAppStorage: function (requestedBytes) {
+        return call("fs.requestAppStorage", [requestedBytes]);
+      },
+    },
+    jobs: {
+      create: function (options) {
+        return call("jobs.create", [options]);
+      },
+      update: function (jobId, update) {
+        return call("jobs.update", [jobId, update]);
+      },
+      complete: function (jobId, detail) {
+        return call("jobs.complete", [jobId, detail]);
+      },
+      fail: function (jobId, error) {
+        return call("jobs.fail", [jobId, error]);
+      },
+      stop: function (jobId, detail) {
+        return call("jobs.stop", [jobId, detail]);
+      },
+      onStop: function (jobId, handler) {
+        if (typeof handler !== "function") throw new TypeError("CAS.jobs.onStop requires a function.");
+        jobStopHandlers.set(jobId, handler);
+        return call("jobs.registerStopHandler", [jobId]).catch(function (error) {
+          jobStopHandlers.delete(jobId);
+          throw error;
+        }).then(function () {
+          return function () { jobStopHandlers.delete(jobId); };
+        });
+      },
+      schedule: function (options) {
+        return call("jobs.schedule", [options]);
       },
     },
     notify: function (title, desc) {

@@ -10,10 +10,26 @@ import {
   escapeHtml,
 } from "./permissions.js";
 import { checkAllForUpdates, applyUpdate } from "./update-checker.js";
-import { syncAppWorkerState } from "./bw-manager.js";
+import {
+  stopAppWorker,
+  stopPluginWorker,
+  requestPluginJobStop,
+  syncAppWorkerState,
+} from "./bw-manager.js";
+import { stopScheduledPluginJob } from "./cas-perms-bridge.js";
 import { uninstallApp, uninstallPlugin } from "./uninstall.js";
 import { fs } from "./fs-manager.js";
 import { announceAppRegistryChange } from "./app-registry-events.js";
+import {
+  deleteBackgroundDownload,
+  listManagedDownloads,
+  listInstallJobs,
+  pauseBackgroundDownload,
+  removeInstallJob,
+  resumeBackgroundDownload,
+  stopCasJob,
+  subscribeToInstallJobs,
+} from "./install-jobs.js";
 
 const PREFERENCES_KEY = "cas.preferences.v1";
 const PROFILE_MARKS = ["C", "A", "B", "M", "S", "R"];
@@ -43,9 +59,11 @@ const WALLPAPERS = {
 };
 const SECTIONS = [
   { id: "apps", label: "Apps", group: "System", icon: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg>', summary: "Installed apps, updates and uninstall controls", keywords: "applications installed update store" },
+  { id: "downloads", label: "Jobs", group: "System", icon: '<svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg>', summary: "Running jobs, downloads, installs and history", keywords: "install progress downloads storage jobs background services" },
   { id: "accounts", label: "Accounts", group: "Personal", icon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>', summary: "Your local profile and JXO account backup", keywords: "profile user name jxo sign in backup" },
   { id: "personalization", label: "Personalization", group: "Personal", icon: '<svg viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>', summary: "Theme, wallpaper, accent color and cursor", keywords: "appearance wallpaper color theme cursor" },
-  { id: "privacy", label: "Privacy & security", group: "Privacy", icon: '<svg viewBox="0 0 24 24"><path d="M12 3 19 6v5c0 4.5-2.8 7.8-7 10-4.2-2.2-7-5.5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg>', summary: "App permissions and CAS screen lock", keywords: "permissions privacy security lock screen" },
+  { id: "permissions", label: "Permissions", group: "Privacy", icon: '<svg viewBox="0 0 24 24"><path d="M12 3 19 6v5c0 4.5-2.8 7.8-7 10-4.2-2.2-7-5.5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg>', summary: "Expand apps and enable or disable permissions", keywords: "permissions privacy security access apps plugins" },
+  { id: "privacy", label: "Privacy & security", group: "Privacy", icon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>', summary: "CAS screen lock and privacy options", keywords: "privacy security lock screen" },
   { id: "about", label: "About CAS", group: "About", icon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5m0-8h.01"/></svg>', summary: "Version and storage information", keywords: "version about help" },
 ];
 
@@ -151,8 +169,11 @@ export async function openSettingsApp(root, { onStore } = {}) {
   const navButtons = [...root.querySelectorAll(".cas-settings-nav__item")];
   const search = root.querySelector("#cas-settings-search");
   let sectionGeneration = 0;
+  let stopDownloadsUpdates = () => {};
 
   async function activateSection(sectionId) {
+    stopDownloadsUpdates();
+    stopDownloadsUpdates = () => {};
     const section = SECTIONS.find((item) => item.id === sectionId);
     if (!section) return;
     const generation = ++sectionGeneration;
@@ -166,6 +187,10 @@ export async function openSettingsApp(root, { onStore } = {}) {
     });
     try {
       if (sectionId === "apps") await renderAppsSection(content, onStore, isCurrentSection);
+      else if (sectionId === "downloads") {
+        stopDownloadsUpdates = await renderDownloadsSection(content, isCurrentSection);
+      }
+      else if (sectionId === "permissions") await renderPermissionsSection(content, isCurrentSection);
       else if (sectionId === "accounts") renderAccountsSection(content);
       else if (sectionId === "personalization") renderPersonalizationSection(content);
       else if (sectionId === "privacy") await renderPrivacySection(content, isCurrentSection);
@@ -285,6 +310,316 @@ async function renderAppsSection(root, onStore, isCurrentSection = () => true) {
     });
   }
   root.querySelector("#cas-check-updates").addEventListener("click", () => runUpdateCheck(root));
+}
+
+async function renderDownloadsSection(root, isCurrentSection = () => true) {
+  root.innerHTML = `
+    <section class="cas-settings-page">
+      <h2>Jobs</h2>
+      <p class="cas-settings-note">Track downloads, installs, app launches, legacy archive extraction, background services, and plugin-scheduled tasks.</p>
+      <article class="cas-settings-card">
+        <div class="cas-settings-card__heading"><div><h3>Running jobs</h3></div></div>
+        <div class="cas-download-list" aria-live="polite"></div>
+      </article>
+      <article class="cas-settings-card">
+        <details class="cas-job-history">
+          <summary>Job history</summary>
+          <div class="cas-job-history__list" aria-live="polite"></div>
+        </details>
+      </article>
+      <article class="cas-settings-card">
+        <div class="cas-settings-card__heading"><div><h3>App storage</h3></div></div>
+        <div class="cas-storage-usage"></div>
+      </article>
+      <article class="cas-settings-card">
+        <div class="cas-settings-card__heading"><div><h3>Automatic cleanup history</h3></div></div>
+        <div class="cas-storage-cleanup-list"></div>
+      </article>
+    </section>
+  `;
+  const jobsContainer = root.querySelector(".cas-download-list");
+  const historyContainer = root.querySelector(".cas-job-history__list");
+  const usageContainer = root.querySelector(".cas-storage-usage");
+  const cleanupContainer = root.querySelector(".cas-storage-cleanup-list");
+  let downloads = [];
+
+  async function stopJob(job) {
+    if (job.category === "background") {
+      if (job.pluginId) stopPluginWorker(job.pluginId);
+      else if (job.appId) stopAppWorker(job.appId);
+      else stopCasJob(job.id, job.ownerId, "Stopped in Settings.");
+    } else if (job.category === "scheduled") {
+      stopScheduledPluginJob(job.id);
+    } else if (job.category === "plugin") {
+      await requestPluginJobStop(job.ownerId.slice("plugin:".length), job.id);
+      stopCasJob(job.id, job.ownerId, "Stopped in Settings.");
+    } else {
+      stopCasJob(job.id, job.ownerId, "Stopped in Settings.");
+    }
+  }
+
+  function renderJobs(jobs = listInstallJobs()) {
+    const visibleJobs = [...jobs];
+    for (const download of downloads) {
+      if (!visibleJobs.some((job) => job.id === download.jobId)) {
+        visibleJobs.push({
+          id: download.jobId,
+          name: download.name,
+          phase: download.state === "downloading"
+            ? "Downloading"
+            : download.state === "paused"
+              ? "Paused"
+              : "Download ready",
+          status: download.state === "downloading"
+            ? "running"
+            : download.state === "paused"
+              ? "paused"
+              : "complete",
+          progress: download.state === "complete" ? 100 : null,
+          detail: download.error || "",
+          updatedAt: download.updatedAt,
+        });
+      }
+    }
+    const downloadsById = new Map(downloads.map((download) => [download.jobId, download]));
+    const activeRows = [];
+    const historyRows = [];
+    visibleJobs.forEach((job) => {
+      const download = downloadsById.get(job.id);
+      const state = download?.pauseReason === "user" ? "paused" : download?.state;
+      const paused = state === "paused" || job.status === "paused";
+      const status = paused ? "paused" : job.status;
+      const isActive = status === "running" || status === "scheduled" || status === "paused";
+      const stateName = job.status === "cancelled" ? "cancelled" : status || "stopped";
+      const row = root.ownerDocument.createElement("article");
+      row.className = `cas-download-job cas-download-job--${stateName}`;
+      row.dataset.jobId = job.id;
+      const heading = root.ownerDocument.createElement("div");
+      heading.className = "cas-download-job__heading";
+      const indicator = root.ownerDocument.createElement("span");
+      indicator.className = `cas-job-indicator cas-job-indicator--${stateName}`;
+      indicator.setAttribute("role", "img");
+      indicator.setAttribute("aria-label", status === "running" ? "Running" : status === "failed" ? "Failed" : status === "complete" ? "Succeeded" : "Stopped");
+      const name = root.ownerDocument.createElement("strong");
+      name.textContent = job.name;
+      const phase = root.ownerDocument.createElement("span");
+      const downloading = state === "downloading" && !paused;
+      phase.textContent = paused
+        ? "Paused"
+        : downloading
+          ? job.phase || "Downloading"
+          : state === "complete" && job.status !== "running"
+            ? "Downloaded"
+            : job.phase;
+      heading.append(indicator, name, phase);
+      row.append(heading);
+      if (downloading || paused || state === "complete" || job.status === "running") {
+        const progress = root.ownerDocument.createElement("progress");
+        progress.max = 100;
+        const cachedProgress = download?.totalBytes
+          ? Math.floor(download.completedBytes / download.totalBytes * 100)
+          : null;
+        if (Number.isFinite(job.progress)) progress.value = job.progress;
+        else if (cachedProgress !== null) progress.value = cachedProgress;
+        if (state === "complete") progress.value = 100;
+        row.append(progress);
+      }
+      const detailText = paused ? download?.error || job.detail : job.detail;
+      if (detailText) {
+        const detail = root.ownerDocument.createElement("p");
+        detail.textContent = detailText;
+        row.append(detail);
+      }
+      const timestamp = root.ownerDocument.createElement("small");
+      timestamp.textContent = new Date(job.updatedAt || download?.updatedAt || Date.now()).toLocaleString();
+      row.append(timestamp);
+
+      const installing = state === "complete" && job.status === "running" &&
+        job.phase !== "Download complete" && job.phase !== "Download ready";
+      if (download && (downloading || paused || (state === "complete" && !installing))) {
+        const actions = root.ownerDocument.createElement("div");
+        actions.className = "cas-download-job__actions";
+        const error = root.ownerDocument.createElement("p");
+        error.className = "cas-download-job__error";
+        error.hidden = true;
+        const addAction = (label, action) => {
+          const button = root.ownerDocument.createElement("button");
+          button.className = "cas-btn cas-btn--text";
+          button.type = "button";
+          button.textContent = label;
+          button.addEventListener("click", async () => {
+            if (action === "delete" && !confirm(`Stop and delete the download for ${job.name}? This removes its saved chunks.`)) return;
+            actions.querySelectorAll("button").forEach((control) => { control.disabled = true; });
+            error.hidden = true;
+            try {
+              if (action === "pause") await pauseBackgroundDownload(job.id);
+              else if (action === "resume") await resumeBackgroundDownload(job.id);
+              else await deleteBackgroundDownload(job.id);
+              await refreshDownloads();
+            } catch (actionError) {
+              const currentRow = [...jobsContainer.querySelectorAll(".cas-download-job")]
+                .find((item) => item.dataset.jobId === job.id);
+              const currentError = currentRow?.querySelector(".cas-download-job__error");
+              if (currentError) {
+                currentError.textContent = `Couldn't ${action} this download: ${actionError.message}`;
+                currentError.hidden = false;
+              }
+              currentRow?.querySelectorAll(".cas-download-job__actions button")
+                .forEach((control) => { control.disabled = false; });
+            }
+          });
+          actions.append(button);
+        };
+        if (downloading) addAction("Pause", "pause");
+        if (paused) addAction("Resume", "resume");
+        if (!installing) addAction("Delete download", "delete");
+        row.append(actions, error);
+      } else if (job.category && job.category !== "install" && job.category !== "download" && job.category !== "launch") {
+        const actions = root.ownerDocument.createElement("div");
+        actions.className = "cas-download-job__actions";
+        const addButton = (label, action) => {
+          const button = root.ownerDocument.createElement("button");
+          button.className = "cas-btn cas-btn--text";
+          button.type = "button";
+          button.textContent = label;
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            try {
+              if (action === "stop") {
+                await stopJob(job);
+              } else {
+                if (isActive) await stopJob(job);
+                removeInstallJob(job.id);
+              }
+            } catch (error) {
+              alert(`Couldn't ${action} "${job.name}": ${error.message}`);
+              button.disabled = false;
+            }
+          });
+          actions.append(button);
+        };
+        if (isActive && (job.category !== "plugin" || job.canStop)) addButton("Stop", "stop");
+        if (!isActive || job.category !== "plugin" || job.canStop) addButton("Delete job", "delete");
+        row.append(actions);
+      } else if (!download && !isActive) {
+        const actions = root.ownerDocument.createElement("div");
+        actions.className = "cas-download-job__actions";
+        const remove = root.ownerDocument.createElement("button");
+        remove.className = "cas-btn cas-btn--text";
+        remove.type = "button";
+        remove.textContent = "Delete history";
+        remove.addEventListener("click", () => removeInstallJob(job.id));
+        actions.append(remove);
+        row.append(actions);
+      }
+      (isActive ? activeRows : historyRows).push(row);
+    });
+    jobsContainer.replaceChildren(...activeRows);
+    if (!activeRows.length) jobsContainer.textContent = "No jobs are currently running.";
+    historyContainer.replaceChildren(...historyRows);
+    if (!historyRows.length) historyContainer.textContent = "Completed, failed, and stopped jobs will appear here.";
+  }
+
+  async function refreshDownloads() {
+    try {
+      downloads = await listManagedDownloads();
+      if (isCurrentSection()) renderJobs();
+    } catch (error) {
+      console.error("[CAS] couldn't load background downloads:", error);
+      jobsContainer.textContent = `Couldn't load downloads: ${error.message}`;
+    }
+  }
+
+  async function renderStorageDetails() {
+    const raw = await fs.readText(["CAS", "apps", "index.json"]);
+    const apps = raw ? JSON.parse(raw) : [];
+    const usage = await Promise.all(apps
+      .filter((app) => app.appId && /^[a-z0-9-]+$/.test(app.appId))
+      .map(async (app) => {
+        const dir = await fs.getDir(["CAS", "apps", "storage", app.appId]);
+        return { name: app.name, size: await measureDirectory(dir) };
+      }));
+    if (!isCurrentSection()) return;
+    usageContainer.replaceChildren();
+    if (!usage.length) {
+      usageContainer.textContent = "No app storage is in use.";
+    } else {
+      usage.forEach((entry) => {
+        const item = root.ownerDocument.createElement("p");
+        item.className = "cas-settings-note";
+        item.textContent = `${entry.name}: ${formatStorageBytes(entry.size)}`;
+        usageContainer.append(item);
+      });
+    }
+
+    const cleanupRaw = await fs.readText(["CAS", "apps", "storage-cleanup.json"]);
+    const events = cleanupRaw ? JSON.parse(cleanupRaw) : [];
+    cleanupContainer.replaceChildren();
+    if (!events.length) {
+      cleanupContainer.textContent = "No files have been removed.";
+      return;
+    }
+    events.forEach((event) => {
+      const item = root.ownerDocument.createElement("article");
+      item.className = "cas-storage-cleanup";
+      const title = root.ownerDocument.createElement("strong");
+      title.textContent = `${event.appName} — ${new Date(event.removedAt).toLocaleString()}`;
+      const files = root.ownerDocument.createElement("p");
+      files.textContent = (event.deleted ?? [])
+        .map((file) => `${file.path} (${formatStorageBytes(file.size)})`)
+        .join(", ");
+      item.append(title, files);
+      cleanupContainer.append(item);
+    });
+  }
+
+  renderJobs();
+  await refreshDownloads();
+  await renderStorageDetails();
+  if (!isCurrentSection()) return () => {};
+  let refreshTimer;
+  const unsubscribe = subscribeToInstallJobs((jobs) => {
+    renderJobs(jobs);
+    root.ownerDocument.defaultView.clearTimeout(refreshTimer);
+    refreshTimer = root.ownerDocument.defaultView.setTimeout(() => {
+      refreshDownloads().catch((error) => console.error("[CAS] download refresh failed:", error));
+    }, 250);
+  });
+  const storageChannel = typeof BroadcastChannel === "function"
+    ? new BroadcastChannel("cas-storage-events")
+    : null;
+  storageChannel?.addEventListener("message", () => {
+    renderStorageDetails().catch((error) => {
+      console.error("[CAS] couldn't refresh storage details:", error);
+    });
+  });
+  return () => {
+    unsubscribe();
+    root.ownerDocument.defaultView.clearTimeout(refreshTimer);
+    storageChannel?.close();
+  };
+}
+
+async function measureDirectory(dir) {
+  let total = 0;
+  for await (const [, handle] of dir.entries()) {
+    if (handle.kind === "directory") total += await measureDirectory(handle);
+    else total += (await handle.getFile()).size;
+  }
+  return total;
+}
+
+function formatStorageBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unit = "B";
+  for (const next of units) {
+    value /= 1024;
+    unit = next;
+    if (value < 1024) break;
+  }
+  return `${value.toFixed(1)} ${unit}`;
 }
 
 function renderAccountsSection(root) {
@@ -453,9 +788,101 @@ function renderPersonalizationSection(root) {
   });
 }
 
-async function renderPrivacySection(root, isCurrentSection = () => true) {
+async function renderPermissionsSection(root, isCurrentSection = () => true) {
   const subjects = await listPermissionSubjects();
   if (!isCurrentSection()) return;
+  root.innerHTML = `
+    <section class="cas-settings-page">
+      <h2>Permissions</h2>
+      <p class="cas-settings-note">Expand an app or plugin to review and change its access. Changes take effect immediately.</p>
+      <div class="cas-permissions-list" id="cas-permissions-list"></div>
+    </section>
+  `;
+  const list = root.querySelector("#cas-permissions-list");
+  if (!subjects.length) {
+    list.innerHTML = `<p class="cas-settings-note">No apps or plugins have requested permissions.</p>`;
+    return;
+  }
+  subjects.forEach((subject) => {
+    const card = root.ownerDocument.createElement("details");
+    card.className = "cas-permission-subject";
+    const summary = root.ownerDocument.createElement("summary");
+    summary.className = "cas-permission-subject__summary";
+    const heading = root.ownerDocument.createElement("strong");
+    heading.textContent = subject.name;
+    const kind = root.ownerDocument.createElement("small");
+    kind.textContent = subject.kind === "plugin" ? "Plugin" : "App";
+    summary.append(heading, kind);
+    card.append(summary);
+    Object.values(PERMISSIONS)
+      .filter((permission) =>
+        !(subject.kind === "plugin" && permission === PERMISSIONS.APP_STORAGE)
+      )
+      .forEach((permission) => {
+        const label = root.ownerDocument.createElement("label");
+        label.className = "cas-perm-row";
+        const checkbox = root.ownerDocument.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = subject.permissions.has(permission);
+        const copy = root.ownerDocument.createElement("span");
+        copy.innerHTML = `<strong>${escapeHtml(PERMISSION_COPY[permission].label)}</strong><small>${escapeHtml(PERMISSION_COPY[permission].desc)}</small>`;
+        checkbox.addEventListener("change", async () => {
+          checkbox.disabled = true;
+          try {
+            if (checkbox.checked) await grantPermission(subject.appId, permission);
+            else await revokePermission(subject.appId, permission);
+            if (permission === PERMISSIONS.BACKGROUND_WORKERS && !subject.appId.startsWith("plugin:")) {
+              await syncAppWorkerState(subject.appId);
+            }
+          } catch (error) {
+            alert(`Couldn't update permission: ${error.message}`);
+            checkbox.checked = !checkbox.checked;
+          } finally {
+            checkbox.disabled = false;
+          }
+        });
+        label.append(checkbox, copy);
+        card.append(label);
+      });
+
+    if (subject.kind === "app") {
+      const quota = root.ownerDocument.createElement("p");
+      quota.className = "cas-settings-note";
+      quota.textContent = `App storage allocation: ${formatStorageBytes(subject.storageQuotaBytes || 5_000_000_000)}. Apps can request a higher limit when needed.`;
+      card.append(quota);
+    }
+
+    if (subject.userSpaceAccess.length) {
+      const access = root.ownerDocument.createElement("div");
+      access.className = "cas-permission-subject__scopes";
+      const accessHeading = root.ownerDocument.createElement("strong");
+      accessHeading.textContent = "Approved userspace folders";
+      const folders = root.ownerDocument.createElement("p");
+      folders.textContent = subject.userSpaceAccess
+        .map((folder) => `casf/CAS/userspace${folder ? `/${folder}` : ""}`)
+        .join(", ");
+      const revokeFolders = root.ownerDocument.createElement("button");
+      revokeFolders.type = "button";
+      revokeFolders.className = "cas-btn cas-btn--danger";
+      revokeFolders.textContent = "Revoke folder access";
+      revokeFolders.addEventListener("click", async () => {
+        revokeFolders.disabled = true;
+        try {
+          await revokePermission(subject.appId, PERMISSIONS.USERSPACE_WRITE);
+          await renderPermissionsSection(root, isCurrentSection);
+        } catch (error) {
+          alert(`Couldn't revoke folder access: ${error.message}`);
+          revokeFolders.disabled = false;
+        }
+      });
+      access.append(accessHeading, folders, revokeFolders);
+      card.append(access);
+    }
+    list.append(card);
+  });
+}
+
+async function renderPrivacySection(root) {
   const preferences = readPreferences();
   root.innerHTML = `
     <section class="cas-settings-page">
@@ -468,73 +895,12 @@ async function renderPrivacySection(root, isCurrentSection = () => true) {
         <p class="cas-settings-note">Anyone can continue past this screen. Use your device lock for security.</p>
         <p class="cas-settings-status" id="cas-lock-status" role="status"></p>
       </article>
-      <article class="cas-settings-card">
-        <div class="cas-settings-card__heading"><div><h3>App permissions</h3></div></div>
-        <div class="cas-permissions-list" id="cas-permissions-list"></div>
-      </article>
     </section>
   `;
   root.querySelector("#cas-lock-on-launch").addEventListener("change", (event) => {
     savePreferences({ ...readPreferences(), lockOnLaunch: event.target.checked }, root.querySelector("#cas-lock-status"), "Lock screen preference saved.");
   });
   root.querySelector("#cas-lock-now").addEventListener("click", () => lockCasScreen(root.ownerDocument));
-  const list = root.querySelector("#cas-permissions-list");
-  if (!subjects.length) {
-    list.innerHTML = `<p class="cas-settings-note">No apps or plugins have requested permissions.</p>`;
-    return;
-  }
-  subjects.forEach((subject) => {
-    const card = root.ownerDocument.createElement("section");
-    card.className = "cas-permission-subject";
-    const heading = root.ownerDocument.createElement("h4");
-    heading.textContent = subject.name;
-    card.append(heading);
-    Object.values(PERMISSIONS).forEach((permission) => {
-      const label = root.ownerDocument.createElement("label");
-      label.className = "cas-perm-row";
-      const checkbox = root.ownerDocument.createElement("input");
-      checkbox.type = "checkbox";
-      checkbox.checked = subject.permissions.has(permission);
-      const copy = root.ownerDocument.createElement("span");
-      copy.innerHTML = `<strong>${escapeHtml(PERMISSION_COPY[permission].label)}</strong><small>${escapeHtml(PERMISSION_COPY[permission].desc)}</small>`;
-      checkbox.addEventListener("change", async () => {
-        checkbox.disabled = true;
-        try {
-          if (checkbox.checked) await grantPermission(subject.appId, permission);
-          else await revokePermission(subject.appId, permission);
-          if (permission === PERMISSIONS.BACKGROUND_WORKERS && !subject.appId.startsWith("plugin:")) {
-            await syncAppWorkerState(subject.appId);
-          }
-        } catch (error) {
-          alert(`Couldn't update permission: ${error.message}`);
-          checkbox.checked = !checkbox.checked;
-        } finally {
-          checkbox.disabled = false;
-        }
-      });
-      label.append(checkbox, copy);
-      card.append(label);
-    });
-    const uninstall = root.ownerDocument.createElement("button");
-    uninstall.type = "button";
-    uninstall.className = "cas-btn cas-btn--danger";
-    uninstall.textContent = "Uninstall";
-    uninstall.addEventListener("click", async () => {
-      if (!confirm(`Uninstall ${subject.name}? This deletes its files and can't be undone.`)) return;
-      uninstall.disabled = true;
-      try {
-        if (subject.kind === "plugin") await uninstallPlugin(subject.appId.replace(/^plugin:/, ""));
-        else await uninstallApp(subject.appId);
-        announceAppRegistryChange();
-        await renderPrivacySection(root, isCurrentSection);
-      } catch (error) {
-        alert(`Couldn't uninstall "${subject.name}": ${error.message}`);
-        uninstall.disabled = false;
-      }
-    });
-    card.append(uninstall);
-    list.append(card);
-  });
 }
 
 function renderAboutSection(root) {

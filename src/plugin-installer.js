@@ -17,6 +17,13 @@ import { fs } from "./fs-manager.js";
 import { showInstallDialog } from "./hpk-installer.js";
 import { installPluginWorkerFiles } from "./bw-manager.js";
 import { openZip } from "./zip-reader.js";
+import {
+  cancelInstallJob,
+  completeInstallJob,
+  createInstallJob,
+  failInstallJob,
+  updateInstallJob,
+} from "./install-jobs.js";
 
 let JSZipCtor = null;
 async function loadJSZip() {
@@ -60,6 +67,7 @@ export async function parseCasPlugin(file) {
 /** Full install flow for one .casplugin File. Returns the plugin's registry entry, or null if cancelled. */
 export async function installCasPlugin(file) {
   const { manifest, zip } = await parseCasPlugin(file);
+  const jobId = createInstallJob(manifest.name, "Waiting for confirmation");
 
   const iconEntry = zip.file(manifest.icon);
   const iconBlob = iconEntry ? await iconEntry.async("blob") : null;
@@ -71,27 +79,42 @@ export async function installCasPlugin(file) {
     icon: iconObjectUrl,
   });
   if (iconObjectUrl) URL.revokeObjectURL(iconObjectUrl);
-  if (!confirmed) return null;
-
-  const pluginId = sanitizePluginName(manifest.name);
-  const mainJsBlob = await zip.file("main.js").async("blob");
-  const apiJsBlob = await zip.file("api.js").async("blob");
-
-  // Public surface apps read via CAS.import("pluginId") talks to.
-  await fs.writeFile(["CAS", "apis", "plugins", pluginId, "api.js"], apiJsBlob);
-  if (iconBlob) {
-    await fs.writeFile(["CAS", "apis", "plugins", pluginId, "icon.png"], iconBlob);
+  if (!confirmed) {
+    cancelInstallJob(jobId);
+    return null;
   }
 
-  // Working copy the always-on background worker actually runs.
-  await installPluginWorkerFiles(pluginId, mainJsBlob, apiJsBlob);
+  try {
+    const pluginId = sanitizePluginName(manifest.name);
+    if (!pluginId) throw new Error("Invalid .casplugin: plugin name has no usable characters.");
+    updateInstallJob(jobId, "Extracting plugin files", 20, `${file.size} byte package`);
+    const mainJsBlob = await zip.file("main.js").async("blob");
+    const apiJsBlob = await zip.file("api.js").async("blob");
 
-  return appendPluginRegistryEntry({
-    name: manifest.name,
-    desc: manifest.desc,
-    pluginId,
-    iconPath: `CAS/apis/plugins/${pluginId}/icon.png`,
-  });
+    updateInstallJob(jobId, "Installing plugin API", 45);
+    // Public surface apps read via CAS.import("pluginId") talks to.
+    await fs.writeFile(["CAS", "apis", "plugins", pluginId, "api.js"], apiJsBlob);
+    if (iconBlob) {
+      await fs.writeFile(["CAS", "apis", "plugins", pluginId, "icon.png"], iconBlob);
+    }
+
+    updateInstallJob(jobId, "Installing background worker", 70);
+    // Working copy the always-on background worker actually runs.
+    await installPluginWorkerFiles(pluginId, mainJsBlob, apiJsBlob);
+
+    updateInstallJob(jobId, "Registering plugin", 90);
+    const entry = await appendPluginRegistryEntry({
+      name: manifest.name,
+      desc: manifest.desc,
+      pluginId,
+      iconPath: `CAS/apis/plugins/${pluginId}/icon.png`,
+    });
+    completeInstallJob(jobId);
+    return entry;
+  } catch (error) {
+    failInstallJob(jobId, error);
+    throw error;
+  }
 }
 
 async function appendPluginRegistryEntry(entry) {

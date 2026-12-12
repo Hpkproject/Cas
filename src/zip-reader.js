@@ -119,6 +119,53 @@ class ZipEntry {
     throw new Error(`Unsupported ZIP entry output type: ${type}`);
   }
 
+  stream() {
+    const entry = this;
+    let reader;
+    let received = 0;
+    return new ReadableStream({
+      async start() {
+        const localHeader = new Uint8Array(
+          await entry._file.slice(entry.localOffset, entry.localOffset + 30).arrayBuffer()
+        );
+        if (readU32(localHeader, 0) !== LOCAL_SIGNATURE) {
+          throw new Error(`Invalid ZIP: local header for "${entry.name}" is malformed.`);
+        }
+        const nameLength = readU16(localHeader, 26);
+        const extraLength = readU16(localHeader, 28);
+        const start = entry.localOffset + 30 + nameLength + extraLength;
+        let stream = entry._file.slice(start, start + entry.compressedSize).stream();
+        if (entry.method === 8) {
+          if (typeof DecompressionStream !== "function") {
+            throw new Error("This browser does not support native ZIP deflate decompression.");
+          }
+          stream = stream.pipeThrough(new DecompressionStream("deflate-raw"));
+        } else if (entry.method !== 0) {
+          throw new Error(`Unsupported ZIP compression method ${entry.method} for "${entry.name}".`);
+        }
+        reader = stream.getReader();
+      },
+      async pull(controller) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (received !== entry.uncompressedSize) {
+            throw new Error(`Invalid ZIP: extracted size for "${entry.name}" does not match its directory entry.`);
+          }
+          controller.close();
+          return;
+        }
+        received += value.byteLength;
+        if (received > entry.uncompressedSize) {
+          throw new Error(`Invalid ZIP: extracted data for "${entry.name}" exceeds its declared size.`);
+        }
+        controller.enqueue(value);
+      },
+      async cancel(reason) {
+        await reader?.cancel(reason);
+      },
+    });
+  }
+
   async bytes() {
     const localHeader = new Uint8Array(
       await this._file.slice(this.localOffset, this.localOffset + 30).arrayBuffer()

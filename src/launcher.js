@@ -8,16 +8,21 @@ const BUILT_IN_APPS = [
   {
     id: "store",
     name: "Store",
-    icon: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16l-1 12H5L4 8Z"/><path d="M9 9V6a3 3 0 0 1 6 0v3"/></svg>`,
   },
   {
     id: "settings",
     name: "Settings",
-    icon: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.4 1.1-1.5 2.6-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-3l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7-1.5-2.6 1.4-1.1a7 7 0 0 1 0-1.8l-1.4-1.1 1.5-2.6 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8h3l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.5 2.6-1.4 1.1a7 7 0 0 1 0 1.7Z" transform="translate(-1 -1) scale(1.08)"/></svg>`,
   },
+  { id: "files", name: "Files" },
+  { id: "camera", name: "Camera" },
 ];
 
-export async function mountLauncher(container, { onStore, onSettings } = {}) {
+const BUILT_IN_ICONS = {
+  files: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h5l2 2h8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/><path d="M3 10h18"/></svg>`,
+  camera: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h3l1.5-2h7L17 7.5h3A1.5 1.5 0 0 1 21.5 9v9a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V9A1.5 1.5 0 0 1 4 7.5Z"/><circle cx="12" cy="13" r="3.5"/></svg>`,
+};
+
+export async function mountLauncher(container, { onStore, onSettings, onFiles, onCamera } = {}) {
   container.innerHTML = `
     <div class="cas-launcher">
       <header class="cas-launcher__header">
@@ -46,6 +51,11 @@ export async function mountLauncher(container, { onStore, onSettings } = {}) {
 
   async function refresh() {
     apps = await loadRegistry();
+    iconUrls.forEach((url) => URL.revokeObjectURL(url));
+    iconUrls.clear();
+    grid.replaceChildren();
+    for (const app of BUILT_IN_APPS) grid.appendChild(createBuiltInCard(app));
+    for (const app of apps) grid.appendChild(createAppCard(app));
     renderGrid(searchInput.value);
   }
 
@@ -56,70 +66,80 @@ export async function mountLauncher(container, { onStore, onSettings } = {}) {
     button.dataset.name = app.name.toLowerCase();
     const icon = document.createElement("span");
     icon.className = `cas-app__icon-wrap cas-app__icon-wrap--${app.id}`;
-    icon.innerHTML = app.icon;
+    if (BUILT_IN_ICONS[app.id]) {
+      icon.innerHTML = BUILT_IN_ICONS[app.id];
+    } else {
+      const image = document.createElement("img");
+      image.className = "cas-app__icon";
+      image.src = new URL(`../icons/apps/${app.id}.png`, import.meta.url);
+      image.alt = "";
+      image.addEventListener("error", () => { image.hidden = true; });
+      icon.append(image);
+    }
     const name = document.createElement("span");
     name.className = "cas-app__name";
     name.textContent = app.name;
     button.append(icon, name);
     button.addEventListener("click", () => {
       if (app.id === "store") onStore?.();
-      else onSettings?.();
+      else if (app.id === "settings") onSettings?.();
+      else if (app.id === "files") onFiles?.();
+      else if (app.id === "camera") onCamera?.();
+    });
+    return button;
+  }
+
+  function createAppCard(app) {
+    const button = document.createElement("button");
+    button.className = "cas-app";
+    button.type = "button";
+    button.draggable = true;
+    button.dataset.appKey = app.appId ?? app.name;
+    button.dataset.name = app.name.toLowerCase();
+
+    const icon = document.createElement("span");
+    icon.className = "cas-app__icon-wrap";
+    const fallback = document.createElement("span");
+    fallback.className = "cas-app__icon-fallback";
+    fallback.textContent = app.name.slice(0, 1).toUpperCase();
+    const image = document.createElement("img");
+    image.className = "cas-app__icon";
+    image.alt = "";
+    image.hidden = true;
+    image.addEventListener("load", () => {
+      fallback.hidden = true;
+      image.hidden = false;
+    });
+    icon.append(fallback, image);
+
+    const name = document.createElement("span");
+    name.className = "cas-app__name";
+    name.textContent = app.name;
+    button.append(icon, name);
+    button.addEventListener("click", () => launchApp(app));
+
+    resolveIconSrc(app).then((src) => {
+      if (!src) return;
+      if (!grid.contains(image)) {
+        URL.revokeObjectURL(src);
+        return;
+      }
+      iconUrls.add(src);
+      image.src = src;
     });
     return button;
   }
 
   function renderGrid(query) {
-    iconUrls.forEach((url) => URL.revokeObjectURL(url));
-    iconUrls.clear();
     const q = query.trim().toLowerCase();
-    const builtIns = BUILT_IN_APPS.filter((app) => !q || app.name.toLowerCase().includes(q));
-    const filtered = q ? apps.filter((app) => app.name.toLowerCase().includes(q)) : apps;
-
-    grid.replaceChildren();
-    emptyState.hidden = apps.length !== 0 || q !== "";
-    noResults.hidden = !q || builtIns.length + filtered.length !== 0;
-    for (const app of builtIns) grid.appendChild(createBuiltInCard(app));
-
-    for (const app of filtered) {
-      const button = document.createElement("button");
-      button.className = "cas-app";
-      button.type = "button";
-      button.draggable = !q;
-      button.dataset.appKey = app.appId ?? app.name;
-      button.dataset.name = app.name.toLowerCase();
-
-      const icon = document.createElement("span");
-      icon.className = "cas-app__icon-wrap";
-      const fallback = document.createElement("span");
-      fallback.className = "cas-app__icon-fallback";
-      fallback.textContent = app.name.slice(0, 1).toUpperCase();
-      const image = document.createElement("img");
-      image.className = "cas-app__icon";
-      image.alt = "";
-      image.hidden = true;
-      image.addEventListener("load", () => {
-        fallback.hidden = true;
-        image.hidden = false;
-      });
-      icon.append(fallback, image);
-
-      const name = document.createElement("span");
-      name.className = "cas-app__name";
-      name.textContent = app.name;
-      button.append(icon, name);
-      button.addEventListener("click", () => launchApp(app));
-      grid.appendChild(button);
-
-      resolveIconSrc(app).then((src) => {
-        if (!src) return;
-        if (!grid.contains(image)) {
-          URL.revokeObjectURL(src);
-          return;
-        }
-        iconUrls.add(src);
-        image.src = src;
-      });
+    let visible = 0;
+    for (const card of grid.children) {
+      card.hidden = Boolean(q) && !card.dataset.name.includes(q);
+      if (card.hasAttribute("data-app-key")) card.draggable = !q;
+      if (!card.hidden) visible += 1;
     }
+    emptyState.hidden = apps.length !== 0 || q !== "";
+    noResults.hidden = !q || visible !== 0;
   }
 
   grid.addEventListener("dragstart", (event) => {

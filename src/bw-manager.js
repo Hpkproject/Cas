@@ -11,8 +11,14 @@
 
 import { fs } from "./fs-manager.js";
 import { PERMISSIONS, getGrantedPermissions } from "./permissions.js";
-import { attachBridge } from "./cas-perms-bridge.js";
+import { attachBridge, stopScheduledJobsForOwner } from "./cas-perms-bridge.js";
 import { CAS_PERMS_CLIENT_SRC } from "./cas-perms-client.js";
+import {
+  createCasJob,
+  failCasJob,
+  listCasJobs,
+  stopCasJob,
+} from "./install-jobs.js";
 
 /** appId -> Worker, so bootAll() can be called repeatedly (e.g. leaving Settings) without piling up duplicate workers. */
 const appWorkers = new Map();
@@ -38,6 +44,14 @@ export async function installPluginWorkerFiles(pluginName, mainJsBlob, apiJsBlob
 
 /** Boots every registered app + plugin background worker. Safe to call repeatedly (skips already-running ones). */
 export async function bootAll() {
+  for (const job of listCasJobs()) {
+    if (job.category === "background" && job.status === "running") {
+      stopCasJob(job.id, job.ownerId, "CAS restarted.");
+    }
+    if (job.category === "scheduled" && job.status === "scheduled") {
+      stopCasJob(job.id, job.ownerId, "Waiting for the plugin to restore its schedule.");
+    }
+  }
   const apps = await loadAppRegistry();
   for (const app of apps) {
     if (!app.backgroundWorker) continue;
@@ -78,20 +92,27 @@ export async function syncAppWorkerState(appId) {
 
 /** Stops one app's background worker, if running. Exported for uninstall.js as well as syncAppWorkerState above. */
 export function stopAppWorker(appId) {
-  const worker = appWorkers.get(appId);
-  if (!worker) return;
-  worker.terminate();
+  const entry = appWorkers.get(appId);
+  if (!entry) return;
+  entry.worker.terminate();
+  stopCasJob(entry.jobId, `system:${appId}`, "Background service stopped.");
   appWorkers.delete(appId);
 }
 
 /** Stops one plugin's background worker, if running — used when uninstalling it. */
 export function stopPluginWorker(pluginId) {
   const entry = pluginWorkers.get(pluginId);
+  stopScheduledJobsForOwner(`plugin:${pluginId}`);
   if (!entry) return;
   for (const pending of entry.pending.values()) {
     pending.reject(new Error(`Plugin "${pluginId}" was uninstalled.`));
   }
+  for (const pending of entry.pendingStops.values()) {
+    clearTimeout(pending.timeout);
+    pending.reject(new Error(`Plugin "${pluginId}" was stopped.`));
+  }
   entry.worker.terminate();
+  stopCasJob(entry.jobId, `system:plugin:${pluginId}`, "Plugin background service stopped.");
   pluginWorkers.delete(pluginId);
 }
 
@@ -104,7 +125,18 @@ async function bootAppWorker(app) {
 
   const worker = new Worker(sourceToBlobUrl(CAS_PERMS_CLIENT_SRC + "\n" + text), { type: "module" });
   attachBridge(worker, { appId, appName: app.name, kind: "worker" });
-  appWorkers.set(appId, worker);
+  const jobId = createCasJob({
+    name: `${app.name} background service`,
+    category: "background",
+    ownerId: `system:${appId}`,
+    appId,
+    phase: "Running",
+  });
+  worker.addEventListener("error", (event) => {
+    failCasJob(jobId, `system:${appId}`, event.message || "Background service failed.");
+    appWorkers.delete(appId);
+  });
+  appWorkers.set(appId, { worker, jobId });
 }
 
 async function bootPluginWorker(plugin) {
@@ -126,10 +158,38 @@ async function bootPluginWorker(plugin) {
 
   const worker = new Worker(sourceToBlobUrl(source), { type: "module" });
   attachBridge(worker, { appId: `plugin:${pluginId}`, appName: plugin.name, kind: "worker" });
+  const jobId = createCasJob({
+    name: `${plugin.name} background service`,
+    category: "background",
+    ownerId: `system:plugin:${pluginId}`,
+    pluginId,
+    phase: "Running",
+  });
+  worker.addEventListener("error", (event) => {
+    failCasJob(jobId, `system:plugin:${pluginId}`, event.message || "Plugin background service failed.");
+    for (const pendingCall of pending.values()) {
+      pendingCall.reject(new Error(`Plugin "${pluginId}" failed.`));
+    }
+    for (const pendingStop of pendingStops.values()) {
+      clearTimeout(pendingStop.timeout);
+      pendingStop.reject(new Error(`Plugin "${pluginId}" failed.`));
+    }
+    pluginWorkers.delete(pluginId);
+  });
 
   const pending = new Map();
+  const pendingStops = new Map();
   worker.addEventListener("message", (event) => {
     const msg = event.data;
+    if (msg?.type === "cas:job-stop-result") {
+      const request = pendingStops.get(msg.stopRequestId);
+      if (!request) return;
+      pendingStops.delete(msg.stopRequestId);
+      clearTimeout(request.timeout);
+      if (msg.ok) request.resolve();
+      else request.reject(new Error(msg.error || "The plugin could not stop this job."));
+      return;
+    }
     if (msg?.type !== "cas:plugin-invoke-result") return;
     const entry = pending.get(msg.callId);
     if (!entry) return;
@@ -138,7 +198,7 @@ async function bootPluginWorker(plugin) {
     else entry.reject(new Error(msg.error));
   });
 
-  pluginWorkers.set(pluginId, { worker, pending });
+  pluginWorkers.set(pluginId, { worker, pending, pendingStops, jobId });
 }
 
 /** Invoked by cas-perms-bridge.js when an app calls CAS.import("x").someMethod(...). */
@@ -151,6 +211,20 @@ export function callPlugin(pluginName, methodName, args) {
   return new Promise((resolve, reject) => {
     entry.pending.set(callId, { resolve, reject });
     entry.worker.postMessage({ type: "cas:plugin-invoke", callId, method: methodName, args });
+  });
+}
+
+export function requestPluginJobStop(pluginId, jobId) {
+  const entry = pluginWorkers.get(pluginId);
+  if (!entry) return Promise.reject(new Error(`Plugin "${pluginId}" is not running.`));
+  const stopRequestId = nextInvokeId++;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      entry.pendingStops.delete(stopRequestId);
+      reject(new Error("The plugin did not respond to the stop request."));
+    }, 10000);
+    entry.pendingStops.set(stopRequestId, { resolve, reject, timeout });
+    entry.worker.postMessage({ type: "cas:job-stop-request", stopRequestId, jobId });
   });
 }
 

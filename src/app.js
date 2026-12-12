@@ -18,6 +18,8 @@ import { fs } from "./fs-manager.js";
 import { didOpenInstallPopup, installHpk, resetInstallPopupState } from "./hpk-installer.js";
 import { installCasPlugin } from "./plugin-installer.js";
 import { mountLauncher } from "./launcher.js";
+import { mountFilesApp } from "./files-app.js";
+import { mountCameraApp } from "./camera-app.js";
 import { mountShell } from "./shell.js";
 import { bootAll as bootBackgroundWorkers } from "./bw-manager.js";
 import {
@@ -32,6 +34,20 @@ import {
   announceAppRegistryChange,
   subscribeToAppRegistryChange,
 } from "./app-registry-events.js";
+import {
+  deleteDownloadedPackage,
+  ensureInstallJob,
+  failInstallJob,
+  listBackgroundDownloadJobs,
+  listDownloadedPackages,
+  listInstallJobs,
+  pauseInstallJob,
+  resumeInstallJob,
+  readDownloadedPackage,
+  startBackgroundDownload,
+  subscribeToBackgroundDownloadComplete,
+  updateInstallJob,
+} from "./install-jobs.js";
 import {
   captureLaunches,
   onLaunch,
@@ -48,6 +64,7 @@ let refreshLauncher = async () => {};
 let destroyCurrentView = () => {};
 let draining = false;
 let packageHostMode = false;
+const installingBackgroundDownloads = new Set();
 
 // A launch can land at any time — including on an already-open CAS
 // window, which is what "launch_handler: focus-existing" gives us.
@@ -62,6 +79,26 @@ async function main() {
     applyPreferences(document);
   });
   registerServiceWorker();
+  navigator.serviceWorker?.addEventListener("controllerchange", () => {
+    if (isMainCasWindow()) {
+      resumeBackgroundDownloads().catch((error) =>
+        console.error("[CAS] could not recover background downloads after a worker update:", error)
+      );
+    }
+  });
+  window.addEventListener("online", () => {
+    if (isMainCasWindow()) {
+      resumeBackgroundDownloads().catch((error) =>
+        console.error("[CAS] could not resume background downloads:", error)
+      );
+    }
+  });
+  subscribeToBackgroundDownloadComplete(({ jobId }) => {
+    if (!isMainCasWindow()) return;
+    installDownloadedPackage(jobId).catch((error) => {
+      console.error("[CAS] could not install downloaded package:", error);
+    });
+  });
   wireManualInstallPaths();
   subscribeToAppRegistryChange(() => {
     refreshLauncher().catch((err) => console.error("[CAS] app list refresh failed:", err));
@@ -104,7 +141,7 @@ async function boot({ storageReady = false } = {}) {
   );
 
   const windowMode = new URLSearchParams(location.search).get("window");
-  if (windowMode === "store" || windowMode === "settings") {
+  if (["store", "settings", "files", "camera"].includes(windowMode)) {
     installerReady = true;
     await mountCasWindow(root, windowMode);
     finishBootScreen();
@@ -137,7 +174,88 @@ async function boot({ storageReady = false } = {}) {
   await mountLauncherView(shell.main);
   if (readPreferences().lockOnLaunch) lockCasScreen(document);
   await drainPendingLaunches();
+  await resumeBackgroundDownloads();
+  await resumeDownloadedPackages();
   finishBootScreen();
+}
+
+function isMainCasWindow() {
+  const windowMode = new URLSearchParams(location.search).get("window");
+  return !["store", "settings", "files", "camera"].includes(windowMode);
+}
+
+async function resumeBackgroundDownloads() {
+  const downloads = await listBackgroundDownloadJobs();
+  const jobs = listInstallJobs();
+  for (const download of downloads) {
+    let job = jobs.find((entry) => entry.id === download.jobId);
+    if (!job) {
+      job = ensureInstallJob(download.jobId, download.name, {
+        catalogId: download.catalogId,
+        category: "download",
+      });
+      jobs.unshift(job);
+    }
+    if (job.status === "failed" || job.status === "complete" || job.status === "cancelled") continue;
+    if (job.status === "paused") resumeInstallJob(job.id);
+    try {
+      await startBackgroundDownload(download);
+    } catch (error) {
+      pauseInstallJob(download.jobId, error);
+      console.error(`[CAS] could not resume download of "${download.name}":`, error);
+    }
+  }
+}
+
+async function resumeDownloadedPackages() {
+  try {
+    const jobs = listInstallJobs();
+    const packages = await listDownloadedPackages();
+    for (const downloaded of packages) {
+      const job = jobs.find((entry) => entry.id === downloaded.jobId);
+      if (job?.status === "complete" || job?.status === "cancelled") {
+        await deleteDownloadedPackage(downloaded.jobId);
+        continue;
+      }
+      await installDownloadedPackage(downloaded.jobId);
+    }
+  } catch (error) {
+    console.error("[CAS] could not resume downloaded packages:", error);
+  }
+}
+
+async function installDownloadedPackage(jobId) {
+  if (!installerReady || installingBackgroundDownloads.has(jobId)) return;
+  installingBackgroundDownloads.add(jobId);
+  ensureInstallJob(
+    jobId,
+    listInstallJobs().find((job) => job.id === jobId)?.name ?? "App",
+    { category: "download" }
+  );
+  updateInstallJob(jobId, "Preparing installation", 100, "Reading the completed package");
+  let removePackage = false;
+  try {
+    const downloaded = await readDownloadedPackage(jobId);
+    if (!downloaded) throw new Error("The completed package is missing from CAS download storage.");
+    ensureInstallJob(jobId, downloaded.name || downloaded.filename || "App");
+    const file = downloaded.file;
+    const installed = await installHpk(file, {
+      jobId,
+      sourceUrl: downloaded.sourceUrl,
+    });
+    if (installed) announceAppRegistryChange();
+    removePackage = true;
+  } catch (error) {
+    failInstallJob(jobId, error);
+    removePackage = true;
+    console.error("[CAS] package installation failed:", error);
+  } finally {
+    try {
+      if (removePackage) await deleteDownloadedPackage(jobId);
+    } finally {
+      installingBackgroundDownloads.delete(jobId);
+    }
+  }
 }
 
 function renderPackageLaunchMode(root, pending) {
@@ -171,6 +289,8 @@ async function mountLauncherView(mainEl) {
   const { refresh, destroy } = await mountLauncher(mainEl, {
     onStore: () => openCasWindow("store"),
     onSettings: () => openCasWindow("settings"),
+    onFiles: () => openCasWindow("files"),
+    onCamera: () => openCasWindow("camera"),
   });
   destroyCurrentView = destroy;
   refreshLauncher = refresh;
@@ -178,22 +298,39 @@ async function mountLauncherView(mainEl) {
 }
 
 async function mountCasWindow(root, mode) {
-  document.title = mode === "store" ? "CAS Store" : "CAS Settings";
+  const titles = {
+    store: "CAS Store",
+    settings: "CAS Settings",
+    files: "Files",
+    camera: "Camera",
+  };
+  document.title = titles[mode] ?? "CAS";
   document.body.dataset.casWindow = mode;
   if (mode === "store") {
     await mountStore(root);
-  } else {
+  } else if (mode === "settings") {
     await openSettingsApp(root, { onStore: () => openCasWindow("store") });
+  } else if (mode === "files") {
+    await mountFilesApp(root, { onBack: () => window.close() });
+  } else if (mode === "camera") {
+    await mountCameraApp(root, { onBack: () => window.close() });
   }
 }
 
 function openCasWindow(mode) {
   const url = new URL(location.href);
   url.searchParams.set("window", mode);
-  const size = mode === "store" ? "width=1080,height=800" : "width=1000,height=760";
+  const sizes = {
+    store: "width=1080,height=800",
+    settings: "width=1000,height=760",
+    files: "width=1040,height=760",
+    camera: "width=1060,height=800",
+  };
+  const size = sizes[mode] ?? "width=1000,height=760";
   const child = window.open(url.href, `cas-${mode}-window`, `popup,${size},resizable=yes`);
   if (!child) {
-    alert(`CAS couldn't open ${mode === "store" ? "the Store" : "Settings"}. Allow pop-ups for CAS and try again.`);
+    const appName = { store: "the Store", settings: "Settings", files: "Files", camera: "Camera" }[mode] ?? mode;
+    alert(`CAS couldn't open ${appName}. Allow pop-ups for CAS and try again.`);
     return;
   }
   child.focus();
@@ -254,7 +391,7 @@ async function renderStorageGate(root) {
 /** Registers the shell service worker (caches index.html, stamps COOP/COEP, routes app previews). */
 function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
-  const workerUrl = new URL("../service-worker.js?v=13", import.meta.url);
+  const workerUrl = new URL("../service-worker.js?v=26", import.meta.url);
   const scope = new URL("../", import.meta.url).pathname;
   navigator.serviceWorker
     .register(workerUrl, { scope, updateViaCache: "none" })

@@ -12,7 +12,11 @@ const IDB_STORE = "handles";
 const IDB_KEY = "casf-root";
 
 const REQUIRED_DIRS = [
+  ["CAS", "userspace"],
+  ["CAS", "userspace", "photos"],
   ["CAS", "apps"],
+  ["CAS", "apps", "runtime"],
+  ["CAS", "apps", "storage"],
   ["CAS", "apps", "assets"],
   ["CAS", "apps", "localstorage"],
   ["CAS", "sys", "api", "3rd-party"],
@@ -22,16 +26,11 @@ const REQUIRED_DIRS = [
   ["CAS", "bws", "plugins"],
 ];
 
-// Paths (root-relative, forward-slash joined) that CAS.fs.modify() — the
-// API exposed to guest apps — must never write to, no matter what
-// filesystem permission an app was granted. This is deliberately the
-// entire "CAS" tree, not just the obviously-sensitive subfolders: an app
-// with filesystem permission that could still reach e.g.
-// CAS/apps/index.json could rewrite its own (or another app's) granted
-// permissions, which would make the whole permission system pointless.
-// Apps get everything else in casf — outside CAS/ entirely — to
-// themselves. Enforced centrally in cas-perms-bridge.js.
-export const PROTECTED_PREFIXES = ["CAS"];
+// The legacy filesystem permission cannot write to CAS-owned files or the
+// quota-managed CAS/apps/storage/ tree. App-private writes are handled
+// separately by cas-perms-bridge.js; new apps should use that API and
+// explicitly approved userspace folders instead of broad casf access.
+export const PROTECTED_PREFIXES = ["CAS", "apps"];
 
 // Real download URLs for the runtime dependencies CAS vendors locally.
 // NOTE on coi-serviceworker.js: it only enables crossOriginIsolated when
@@ -148,6 +147,7 @@ export class FsManager {
     const perm = await handle.queryPermission({ mode: "readwrite" });
     if (perm === "granted") {
       this.root = handle;
+      await this.scaffold();
       return true;
     }
     // Re-prompt is required by spec; must happen inside a user gesture,
@@ -155,6 +155,7 @@ export class FsManager {
     const requested = await handle.requestPermission({ mode: "readwrite" });
     if (requested === "granted") {
       this.root = handle;
+      await this.scaffold();
       return true;
     }
     return false;
@@ -193,6 +194,7 @@ export class FsManager {
     for (const segments of REQUIRED_DIRS) {
       await ensureDirPath(this.root, segments);
     }
+    await this.migrateDirectory(["userspace"], ["CAS", "userspace"]);
   }
 
   /**
@@ -233,10 +235,45 @@ export class FsManager {
     }
   }
 
+  /** Reads a file relative to casf root, or null if missing. */
+  async readFile(segments) {
+    try {
+      const { dir, fileName } = await resolvePath(this.root, segments, {
+        createDirs: false,
+      });
+      return await (await dir.getFileHandle(fileName)).getFile();
+    } catch (err) {
+      if (err.name === "NotFoundError") return null;
+      throw err;
+    }
+  }
+
+  /** Lists direct files and folders under a casf-relative directory. */
+  async listDirectory(segments) {
+    const dir = await walkExisting(this.root, normalizePathSegments(segments));
+    const entries = [];
+    for await (const [name, handle] of dir.entries()) {
+      entries.push({ name, kind: handle.kind });
+    }
+    return entries.sort((a, b) =>
+      a.kind === b.kind
+        ? a.name.localeCompare(b.name)
+        : a.kind === "directory" ? -1 : 1
+    );
+  }
+
   /** Writes text/blob content relative to casf root, creating dirs as needed. */
   async writeFile(segments, data) {
     const { dir, fileName } = await resolvePath(this.root, segments);
     await writeFile(dir, fileName, data);
+  }
+
+  /** Streams file content to casf without buffering the complete file in memory. */
+  async writeFileStream(segments, stream) {
+    const { dir, fileName } = await resolvePath(this.root, segments);
+    const handle = await dir.getFileHandle(fileName, { create: true });
+    const writable = await handle.createWritable();
+    await stream.pipeTo(writable);
   }
 
   /** Returns a directory handle relative to casf root, creating it if needed. */
@@ -261,6 +298,44 @@ export class FsManager {
       if (err.name === "NotFoundError") return;
       throw err;
     }
+  }
+
+  async migrateDirectory(sourceSegments, targetSegments) {
+    let source;
+    try {
+      source = await walkExisting(this.root, sourceSegments);
+    } catch (error) {
+      if (error.name === "NotFoundError") return;
+      throw error;
+    }
+    const target = await ensureDirPath(this.root, targetSegments);
+    await mergeDirectory(source, target);
+  }
+}
+
+async function mergeDirectory(source, target) {
+  for await (const [name, handle] of source.entries()) {
+    if (handle.kind === "directory") {
+      const targetChild = await target.getDirectoryHandle(name, { create: true });
+      await mergeDirectory(handle, targetChild);
+      const remaining = [];
+      for await (const entry of handle.values()) remaining.push(entry.name);
+      if (remaining.length === 0) await source.removeEntry(name);
+      continue;
+    }
+
+    let targetExists = true;
+    try {
+      await target.getFileHandle(name);
+    } catch (error) {
+      if (error.name !== "NotFoundError") throw error;
+      targetExists = false;
+    }
+    if (!targetExists) {
+      const file = await handle.getFile();
+      await writeFile(target, name, file);
+    }
+    await source.removeEntry(name);
   }
 }
 
