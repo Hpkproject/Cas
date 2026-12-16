@@ -1,5 +1,5 @@
 const CACHE = "cas-store-v4";
-const ASSETS = ["./", "./index.html", "./style.css", "./src/store.js", "./apps.json", "./manifest.json", "./store-icon.svg"];
+const ASSETS = ["./", "./index.html", "./style.css", "./src/store.js",  "./manifest.json", "./store-icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting()));

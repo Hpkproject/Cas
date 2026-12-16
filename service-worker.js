@@ -58,7 +58,6 @@ const SHELL_ASSETS = [
   "store/style.css",
   "store/src/store.js",
   "store/sw.js",
-  "store/apps.json",
   "store/manifest.json",
   "store/store-icon.svg",
 ].map((path) => `${BASE_PATH}/${path}`);
