@@ -8,7 +8,7 @@ import {
   subscribeToInstallJobs,
 } from "../../src/install-jobs.js";
 
-const catalogUrl = new URL("https://hpkproject.github.io/Cora-Appstore/apps.json", import.meta.url);
+const catalogUrl = new URL("https://cora-appstore.netlify.app/apps.json", import.meta.url);
 const storeBase = new URL("../", import.meta.url);
 
 export async function mountStore(root) {

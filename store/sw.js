@@ -1,4 +1,4 @@
-const CACHE = "cas-store-v4";
+const CACHE = "cas-store-v5";
 const ASSETS = ["./", "./index.html", "./style.css", "./src/store.js",  "./manifest.json", "./store-icon.svg"];
 
 self.addEventListener("install", (event) => {

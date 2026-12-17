@@ -8,7 +8,7 @@
  * -----------------------------------------------------------------------
  */
 
-const SHELL_CACHE_NAME = "cas-shell-v24";
+const SHELL_CACHE_NAME = "cas-shell-v25";
 const DOWNLOAD_CACHE_NAME = "cas-install-downloads-v1";
 const FS_DB_NAME = "cas-fs-handles";
 const FS_DB_STORE = "handles";
